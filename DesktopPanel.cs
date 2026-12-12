@@ -1,0 +1,647 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using System.Xml.Linq;
+
+static class PanelTypography
+{
+    internal static readonly Font Body = Create("Noto Sans SC", 8.75f, FontStyle.Regular);
+    internal static readonly Font Title = Create("Noto Sans SC Medium", 10.25f, FontStyle.Bold);
+    internal static readonly Font Caption = Create("Noto Sans SC", 7.75f, FontStyle.Regular);
+
+    static Font Create(string familyName, float points, FontStyle fallbackStyle)
+    {
+        try
+        {
+            using (var family = new FontFamily(familyName))
+                return new Font(family, points, FontStyle.Regular);
+        }
+        catch (ArgumentException)
+        {
+            return new Font("Microsoft YaHei UI", points, fallbackStyle);
+        }
+    }
+}
+
+sealed class OpacitySetting : ToolStripControlHost
+{
+    internal readonly TrackBar Slider;
+    readonly Label valueLabel;
+
+    internal OpacitySetting() : base(new Panel())
+    {
+        Name = "BackgroundOpacity";
+        var panel = (Panel)Control;
+        panel.Font = PanelTypography.Body;
+        panel.BackColor = SystemColors.Menu;
+        panel.ForeColor = SystemColors.MenuText;
+        int line = panel.Font.Height + 4;
+        var caption = new Label { Text = "全局背景不透明度", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
+        valueLabel = new Label { Dock = DockStyle.Right, Width = line * 2, TextAlign = ContentAlignment.MiddleRight };
+        var heading = new Panel { Dock = DockStyle.Top, Height = line };
+        heading.Controls.Add(caption);
+        heading.Controls.Add(valueLabel);
+        Slider = new TrackBar { Name = "OpacitySlider", AccessibleName = caption.Text, Dock = DockStyle.Fill,
+            AutoSize = false, TickStyle = TickStyle.None, Minimum = 0, Maximum = 100, Value = 60,
+            SmallChange = 1, LargeChange = 10, BackColor = panel.BackColor };
+        panel.Padding = new Padding(8, 2, 8, 2);
+        panel.Controls.Add(Slider);
+        panel.Controls.Add(heading);
+        AutoSize = false;
+        Size = new Size(Math.Max(220, line * 8), line + Math.Max(32, line) + 4);
+        Slider.ValueChanged += (s, e) => UpdateLabel();
+        UpdateLabel();
+    }
+
+    internal void UpdateLabel()
+    {
+        valueLabel.Text = (Slider.Enabled ? Slider.Value : 100) + "%";
+    }
+}
+
+abstract class DesktopPanel : Form
+{
+    const int HeaderHeight = 48;
+    const int MinimumWidth = 296;
+    readonly DesktopGroups organizer;
+    readonly string settingsFile;
+    readonly string panelKind;
+    readonly int minimumHeight;
+    readonly bool rememberVisibility;
+    readonly HeaderIconButton toggle;
+    readonly HeaderIconButton lockButton;
+    readonly Panel resizeStrip;
+    readonly GlassHeader header;
+    readonly ToolStripMenuItem glassOption;
+    readonly OpacitySetting opacitySetting;
+    readonly ToolStripMenuItem floatingOption;
+    readonly Dictionary<Control, Color> surfaces = new Dictionary<Control, Color>();
+    readonly List<GlassButton> glassButtons = new List<GlassButton>();
+    IconListView iconGrid;
+    int iconColumns;
+    bool materialReady, applyingMaterial, transparencyAllowed, changingLayer;
+    Size expandedSize;
+    bool collapsed;
+
+    protected static readonly Color HeaderColor = Color.FromArgb(38, 43, 54);
+    protected static readonly Color SurfaceColor = Color.FromArgb(25, 29, 39);
+    protected static readonly Color AccentColor = Color.FromArgb(240, 214, 173);
+    protected static readonly Color TextColor = Color.FromArgb(249, 248, 246);
+    protected static readonly Color ButtonColor = Color.FromArgb(52, 58, 72);
+    protected readonly Panel ContentArea = new Panel { Dock = DockStyle.Fill, BackColor = SurfaceColor };
+    protected readonly ContextMenuStrip PanelMenu = new ContextMenuStrip { Font = PanelTypography.Body };
+    protected readonly ToolTip Hints = new ToolTip();
+    protected event EventHandler LockChanged;
+
+    public bool Locked { get; private set; }
+    public bool OpenOnStartup { get; private set; }
+    public bool CompositedSurface { get; private set; }
+    public string Title { get { return Text; } }
+
+    [DllImport("user32.dll")]
+    static extern bool SetWindowPos(IntPtr handle, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct WindowPosition
+    {
+        public IntPtr Window, After;
+        public int X, Y, Width, Height;
+        public uint Flags;
+    }
+
+    static readonly IntPtr HwndBottom = new IntPtr(1);
+
+    protected DesktopPanel(DesktopGroups app, string settingsFile, string defaultTitle, string panelKind,
+        Rectangle initialBounds, int minimumHeight, bool rememberVisibility = false)
+    {
+        organizer = app;
+        this.settingsFile = settingsFile;
+        this.panelKind = panelKind;
+        this.minimumHeight = minimumHeight;
+        this.rememberVisibility = rememberVisibility;
+        expandedSize = initialBounds.Size;
+        OpenOnStartup = true;
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.Manual;
+        ShowInTaskbar = false;
+        Bounds = initialBounds;
+        BackColor = SurfaceColor;
+        ForeColor = TextColor;
+        Font = PanelTypography.Body;
+
+        var shell = new Panel { Dock = DockStyle.Fill, BackColor = SurfaceColor };
+        header = new GlassHeader { Dock = DockStyle.Top, Height = HeaderHeight,
+            Width = ClientSize.Width, BackColor = HeaderColor, ForeColor = Color.White,
+            Font = PanelTypography.Title };
+        header.Text = Text = defaultTitle;
+        lockButton = HeaderButton(2, "PanelLock", HeaderGlyph.Unlocked);
+        lockButton.Click += (s, e) => ToggleLock();
+        toggle = HeaderButton(1, "PanelToggle", HeaderGlyph.Collapse);
+        toggle.Click += (s, e) => Toggle();
+        var more = HeaderButton(0, "PanelOptions", HeaderGlyph.More);
+        more.AccessibleName = panelKind + "菜单";
+        more.ContextMenuStrip = PanelMenu;
+        header.ContextMenuStrip = PanelMenu;
+        Hints.SetToolTip(more, more.AccessibleName);
+        more.Click += (s, e) => PanelMenu.Show(more, new Point(0, more.Height));
+        header.Controls.AddRange(new Control[] { lockButton, toggle, more });
+
+        glassOption = new ToolStripMenuItem("液态玻璃") { Name = "GlassEffect", CheckOnClick = true, Checked = app.LiquidGlass };
+        opacitySetting = new OpacitySetting();
+        var settingsMenu = new ToolStripMenuItem("设置") { Name = "PanelSettings" };
+        settingsMenu.DropDownItems.AddRange(new ToolStripItem[] { opacitySetting, glassOption });
+        floatingOption = new ToolStripMenuItem("悬浮置顶") { Name = "FloatOnTop", CheckOnClick = true };
+        PanelMenu.Items.Add(settingsMenu);
+        PanelMenu.Items.Add(floatingOption);
+        PanelMenu.Items.Add(new ToolStripSeparator());
+        glassOption.Click += (s, e) =>
+        {
+            app.SetLiquidGlass(glassOption.Checked);
+            app.SaveAppearance();
+        };
+        opacitySetting.Slider.Value = app.BackgroundOpacity;
+        opacitySetting.Slider.ValueChanged += (s, e) =>
+        {
+            var slider = opacitySetting.Slider;
+            if (!materialReady || applyingMaterial || !transparencyAllowed ||
+                slider.Value == Math.Max(slider.Minimum, app.BackgroundOpacity)) return;
+            app.SetBackgroundOpacity(slider.Value);
+            if (!slider.Capture) app.SaveAppearance();
+        };
+        app.BackgroundOpacityChanged += ApplySharedOpacity;
+        app.LiquidGlassChanged += ApplySharedGlass;
+        opacitySetting.Slider.MouseCaptureChanged += (s, e) => { if (!opacitySetting.Slider.Capture) app.SaveAppearance(); };
+        settingsMenu.DropDownClosed += (s, e) => app.SaveAppearance();
+        floatingOption.Click += (s, e) =>
+        {
+            ApplyFloating();
+            Save();
+        };
+
+        var body = new Panel { Dock = DockStyle.Fill, BackColor = SurfaceColor };
+        resizeStrip = new Panel { Dock = DockStyle.Bottom, Height = 17, BackColor = SurfaceColor };
+        var grip = new GlassLabel { Name = "PanelResizeGrip", Text = "⋰", ForeColor = Color.FromArgb(177, 182, 196),
+            TextAlign = ContentAlignment.MiddleCenter, Dock = DockStyle.Right, Width = 28,
+            Cursor = Cursors.SizeNWSE, AccessibleName = "调整" + panelKind + "大小" };
+        Hints.SetToolTip(grip, "拖动调整大小");
+        resizeStrip.Controls.Add(grip);
+        body.Controls.Add(ContentArea);
+        body.Controls.Add(resizeStrip);
+        // Keep the header's right-anchored buttons aligned from the very first layout pass.
+        shell.Size = ClientSize;
+        shell.Controls.Add(body);
+        shell.Controls.Add(header);
+        Controls.Add(shell);
+        BindResizeGrip(grip);
+        BindTitleDrag();
+        FormClosing += (s, e) =>
+        {
+            app.SaveAppearance();
+            if (!app.Exiting && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                HidePanel();
+            }
+        };
+        Disposed += (s, e) =>
+        {
+            app.BackgroundOpacityChanged -= ApplySharedOpacity;
+            app.LiquidGlassChanged -= ApplySharedGlass;
+            Hints.Dispose();
+            PanelMenu.Dispose();
+        };
+        SizeChanged += (s, e) => UpdateCorners();
+    }
+
+    protected void RestoreLayout(IconListView grid = null)
+    {
+        iconGrid = grid;
+        bool loaded = LoadSettings();
+        int savedColumns = iconColumns;
+        int savedWidth = expandedSize.Width;
+        if (grid != null)
+        {
+            if (iconColumns < 1)
+                iconColumns = loaded ? Math.Max(1, expandedSize.Width / grid.IconCellSize.Width) : 3;
+            AddColumnMenu();
+        }
+        KeepOnScreen();
+        bool adjustedGrid = grid != null && loaded && (savedColumns != iconColumns || savedWidth != expandedSize.Width);
+        if (adjustedGrid || (rememberVisibility && !File.Exists(settingsFile))) Save();
+    }
+
+    void AddColumnMenu()
+    {
+        var widths = new ToolStripMenuItem("图标列数") { Name = "IconColumns" };
+        var lockItem = new ToolStripMenuItem { Name = "CompactLock" };
+        var foldItem = new ToolStripMenuItem { Name = "CompactToggle" };
+        lockItem.Click += (s, e) => ToggleLock();
+        foldItem.Click += (s, e) => Toggle();
+        PanelMenu.Items.Insert(0, widths);
+        PanelMenu.Items.Insert(1, lockItem);
+        PanelMenu.Items.Insert(2, foldItem);
+        Hints.SetToolTip(resizeStrip.Controls["PanelResizeGrip"], "拖动调整大小，宽度按整列变化");
+        header.SizeChanged += (s, e) => FitHeaderButtons();
+        FitHeaderButtons();
+        PanelMenu.Opening += (s, e) =>
+        {
+            lockItem.Text = lockButton.AccessibleName;
+            lockItem.Visible = !lockButton.Visible;
+            foldItem.Text = toggle.AccessibleName;
+            foldItem.Visible = !toggle.Visible;
+            widths.Enabled = !Locked;
+            int maximum = Math.Max(1, Screen.FromPoint(Location).WorkingArea.Width / iconGrid.IconCellSize.Width);
+            var items = widths.DropDownItems;
+            while (items.Count > maximum)
+            {
+                var last = items[items.Count - 1];
+                items.RemoveAt(items.Count - 1);
+                last.Dispose();
+            }
+            while (items.Count < maximum)
+            {
+                int count = items.Count + 1;
+                items.Add(new ToolStripMenuItem(count + " 列", null, (sender, args) =>
+                {
+                    if (Locked || iconColumns == count) return;
+                    iconColumns = count;
+                    KeepOnScreen();
+                    Save();
+                }));
+            }
+            for (int i = 0; i < items.Count; i++)
+                ((ToolStripMenuItem)items[i]).Checked = i + 1 == iconColumns;
+        };
+    }
+
+    void FitHeaderButtons()
+    {
+        lockButton.Visible = header.Width >= 200;
+        toggle.Visible = header.Width >= 154;
+        Hints.SetToolTip(header, header.Width < 200 ? Title : null);
+    }
+
+    int FitColumnWidth(int columns, int availableWidth, int cellWidth)
+    {
+        iconColumns = Math.Max(1, Math.Min(columns, availableWidth / cellWidth));
+        return iconColumns * cellWidth;
+    }
+
+    protected override bool ShowWithoutActivation { get { return true; } }
+
+    void ApplyFloating()
+    {
+        changingLayer = true;
+        try
+        {
+            TopMost = floatingOption.Checked;
+            if (Visible)
+            {
+                if (TopMost) BringToFront(); else LowerToDesktop();
+            }
+        }
+        finally { changingLayer = false; }
+    }
+
+    void LowerToDesktop()
+    {
+        if (!TopMost && IsHandleCreated) SetWindowPos(Handle, HwndBottom, 0, 0, 0, 0, 0x0013);
+    }
+
+    public void ShowOnDesktop()
+    {
+        if (Visible) return;
+        Show();
+        LowerToDesktop();
+    }
+
+    HeaderIconButton HeaderButton(int indexFromRight, string name, HeaderGlyph glyph)
+    {
+        const int target = 36, rightMargin = 8;
+        return new HeaderIconButton { Name = name, Glyph = glyph,
+            Bounds = new Rectangle(header.Width - rightMargin - (indexFromRight + 1) * target,
+                (HeaderHeight - target) / 2, target, target),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right, Cursor = Cursors.Hand };
+    }
+
+    void BindResizeGrip(Control grip)
+    {
+        Point origin = Point.Empty;
+        Size original = Size.Empty;
+        grip.MouseDown += (s, e) =>
+        {
+            if (Locked || collapsed || e.Button != MouseButtons.Left) return;
+            origin = grip.PointToScreen(e.Location);
+            original = Size;
+            grip.Capture = true;
+        };
+        grip.MouseMove += (s, e) =>
+        {
+            if (Locked || collapsed || !grip.Capture || e.Button != MouseButtons.Left) return;
+            Point pointer = grip.PointToScreen(e.Location);
+            Rectangle area = Screen.FromPoint(Location).WorkingArea;
+            int requested = original.Width + pointer.X - origin.X;
+            int available = area.Right - Left;
+            int width;
+            if (iconGrid != null)
+            {
+                int cell = iconGrid.IconCellSize.Width;
+                width = FitColumnWidth((requested + cell / 2) / cell, available, cell);
+            }
+            else width = Math.Max(MinimumWidth, Math.Min(requested, available));
+            int height = Math.Max(minimumHeight, Math.Min(original.Height + pointer.Y - origin.Y, area.Bottom - Top));
+            expandedSize = new Size(width, height);
+            if (Size != expandedSize) Size = expandedSize;
+        };
+        grip.MouseUp += (s, e) => { if (e.Button == MouseButtons.Left) grip.Capture = false; };
+        grip.MouseCaptureChanged += (s, e) => { if (!grip.Capture) Save(); };
+    }
+
+    void BindTitleDrag()
+    {
+        Point origin = Point.Empty;
+        Point original = Point.Empty;
+        header.MouseDown += (s, e) =>
+        {
+            if (Locked || e.Button != MouseButtons.Left) return;
+            origin = Cursor.Position;
+            original = Location;
+            header.Capture = true;
+        };
+        header.MouseMove += (s, e) =>
+        {
+            if (Locked || !header.Capture || e.Button != MouseButtons.Left) return;
+            Point pointer = Cursor.Position;
+            Location = new Point(original.X + pointer.X - origin.X, original.Y + pointer.Y - origin.Y);
+        };
+        header.MouseUp += (s, e) =>
+        {
+            if (Locked || e.Button != MouseButtons.Left) return;
+            header.Capture = false;
+            KeepOnScreen();
+            Save();
+        };
+        header.DoubleClick += (s, e) => Toggle();
+    }
+
+    void UpdateCorners()
+    {
+        // DWM clips the live backdrop and every child together. A window region disables that clip.
+        if (!materialReady || CompositedSurface || ClientSize.Width < 1 || ClientSize.Height < 1) return;
+        using (var outline = GlassMaterial.Rounded(ClientRectangle, 14))
+            Region = new Region(outline);
+    }
+
+    protected override void OnLoad(EventArgs e)
+    {
+        if (!materialReady)
+        {
+            BindGlassControls(this);
+            materialReady = true;
+        }
+        ApplyMaterial();
+        base.OnLoad(e);
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        if (materialReady) ApplyMaterial();
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        const int windowPosChanging = 0x0046;
+        const uint noZOrder = 0x0004;
+        if (message.Msg == windowPosChanging && floatingOption != null && !changingLayer)
+        {
+            // An activation must not swap adjacent glass panels: their shadows sample each other.
+            var position = (WindowPosition)Marshal.PtrToStructure(message.LParam, typeof(WindowPosition));
+            if ((position.Flags & noZOrder) == 0 && position.After != HwndBottom)
+            {
+                bool layerChange = position.After == new IntPtr(-1) || position.After == new IntPtr(-2);
+                if (!floatingOption.Checked && (!Visible || layerChange))
+                    position.After = HwndBottom;
+                else if (Visible && !layerChange)
+                    position.Flags |= noZOrder;
+                Marshal.StructureToPtr(position, message.LParam, false);
+            }
+        }
+        base.WndProc(ref message);
+        if (!materialReady || applyingMaterial || !IsHandleCreated || Disposing) return;
+        const int compositionChanged = 0x031E, settingsChanged = 0x001A, displayChanged = 0x007E, dpiChanged = 0x02E0;
+        if (message.Msg == compositionChanged ||
+            (message.Msg == settingsChanged && GlassMaterial.TransparencyAllowed() != transparencyAllowed))
+            ApplyMaterial();
+        if (iconGrid != null && (message.Msg == settingsChanged || message.Msg == displayChanged || message.Msg == dpiChanged))
+            BeginInvoke((MethodInvoker)(() =>
+            {
+                if (IsDisposed || Disposing) return;
+                KeepOnScreen();
+                iconGrid.FitFileCaptions();
+                iconGrid.UpdateIconWorkArea();
+            }));
+    }
+
+    void BindGlassControls(Control control)
+    {
+        var button = control as GlassButton;
+        if (button != null) glassButtons.Add(button);
+        else if (control == this || control.BackColor == SurfaceColor || control.BackColor == HeaderColor)
+            surfaces[control] = control.BackColor;
+        foreach (Control child in control.Controls) BindGlassControls(child);
+    }
+
+    void ApplySharedOpacity()
+    {
+        var slider = opacitySetting.Slider;
+        int percent = Math.Max(slider.Minimum, organizer.BackgroundOpacity);
+        slider.Value = percent;
+        if (!materialReady || applyingMaterial || !transparencyAllowed) return;
+        if (CompositedSurface)
+        {
+            if (!GlassMaterial.SetTint(Handle, glassOption.Checked, percent)) ApplyMaterial();
+        }
+        else Opacity = percent / 100.0;
+    }
+
+    void ApplySharedGlass()
+    {
+        bool enabled = organizer.LiquidGlass;
+        if (glassOption.Checked != enabled) glassOption.Checked = enabled;
+        if (!materialReady || applyingMaterial) return;
+        ApplyMaterial();
+    }
+
+    void ApplyMaterial()
+    {
+        if (!materialReady || applyingMaterial || !IsHandleCreated) return;
+        applyingMaterial = true;
+        try
+        {
+            transparencyAllowed = GlassMaterial.TransparencyAllowed();
+            var slider = opacitySetting.Slider;
+            glassOption.Enabled = slider.Enabled = transparencyAllowed;
+            if (transparencyAllowed)
+            {
+                // A layered whole-window opacity also dims text and prevents native acrylic.
+                Opacity = 1;
+                AllowTransparency = false;
+                if (Region != null) Region = null;
+                CompositedSurface = GlassMaterial.Enable(Handle, glassOption.Checked, organizer.BackgroundOpacity);
+            }
+            else
+            {
+                if (CompositedSurface) GlassMaterial.Disable(Handle);
+                CompositedSurface = false;
+            }
+            // Without a compositor WinForms fades the entire window. Keep it reachable at the minimum.
+            slider.Minimum = transparencyAllowed && !CompositedSurface ? 1 : 0;
+            slider.Value = Math.Max(slider.Minimum, organizer.BackgroundOpacity);
+            if (!CompositedSurface) Opacity = transparencyAllowed ? slider.Value / 100.0 : 1;
+            opacitySetting.UpdateLabel();
+            foreach (var surface in surfaces)
+            {
+                surface.Key.BackColor = CompositedSurface ? Color.Black : surface.Value;
+                var list = surface.Key as IconListView;
+                if (list != null)
+                {
+                    list.GlassBackground = CompositedSurface;
+                    list.OwnerDraw = CompositedSurface || list.View == View.LargeIcon ||
+                        (list is DueListView && !SystemInformation.HighContrast);
+                }
+                var label = surface.Key as GlassLabel;
+                if (label != null) label.Glass = CompositedSurface;
+            }
+            foreach (var button in glassButtons)
+            {
+                button.Glass = CompositedSurface;
+                button.FlatAppearance.MouseOverBackColor = button.BackColor;
+                button.FlatAppearance.MouseDownBackColor = button.BackColor;
+            }
+            header.Glass = CompositedSurface;
+            header.Specular = glassOption.Checked;
+            UpdateCorners();
+            Invalidate(true);
+        }
+        finally { applyingMaterial = false; }
+    }
+
+    public void Rename(string name)
+    {
+        header.Text = Text = name;
+        if (iconGrid != null && header.Width < 200) Hints.SetToolTip(header, name);
+        Save();
+    }
+
+    void ToggleLock()
+    {
+        Locked = !Locked;
+        ApplyState();
+        if (LockChanged != null) LockChanged(this, EventArgs.Empty);
+        Save();
+    }
+
+    void Toggle()
+    {
+        collapsed = !collapsed;
+        KeepOnScreen();
+        Save();
+    }
+
+    void ApplyState()
+    {
+        Size = new Size(expandedSize.Width, collapsed ? HeaderHeight : expandedSize.Height);
+        resizeStrip.Visible = !Locked && !collapsed;
+        toggle.Glyph = collapsed ? HeaderGlyph.Expand : HeaderGlyph.Collapse;
+        toggle.AccessibleName = (collapsed ? "展开" : "折叠") + panelKind;
+        Hints.SetToolTip(toggle, toggle.AccessibleName);
+        lockButton.Glyph = Locked ? HeaderGlyph.Locked : HeaderGlyph.Unlocked;
+        lockButton.AccessibleName = (Locked ? "解锁" : "锁定") + panelKind;
+        Hints.SetToolTip(lockButton, lockButton.AccessibleName);
+        header.Cursor = Locked ? Cursors.Default : Cursors.SizeAll;
+    }
+
+    public void KeepOnScreen()
+    {
+        Rectangle area = (iconGrid == null ? Screen.FromRectangle(Bounds) : Screen.FromPoint(Location)).WorkingArea;
+        int width = iconGrid == null ? Math.Min(expandedSize.Width, Math.Max(MinimumWidth, area.Width))
+            : FitColumnWidth(iconColumns, area.Width, iconGrid.IconCellSize.Width);
+        expandedSize = new Size(
+            width,
+            Math.Min(expandedSize.Height, Math.Max(minimumHeight, area.Height)));
+        ApplyState();
+        Location = new Point(
+            Math.Max(area.Left, Math.Min(Left, area.Right - Width)),
+            Math.Max(area.Top, Math.Min(Top, area.Bottom - Height)));
+    }
+
+    protected void HidePanel()
+    {
+        if (rememberVisibility)
+        {
+            OpenOnStartup = false;
+            Save();
+        }
+        Hide();
+    }
+
+    protected void RevealPanel()
+    {
+        bool changed = !OpenOnStartup || collapsed;
+        OpenOnStartup = true;
+        collapsed = false;
+        KeepOnScreen();
+        if (changed) Save();
+        ShowOnDesktop();
+        Activate();
+    }
+
+    bool LoadSettings()
+    {
+        try
+        {
+            XElement settings = XElement.Load(settingsFile);
+            header.Text = Text = (string)settings.Attribute("name") ?? Title;
+            Location = new Point((int?)settings.Attribute("x") ?? Left, (int?)settings.Attribute("y") ?? Top);
+            collapsed = (bool?)settings.Attribute("collapsed") ?? false;
+            Locked = (bool?)settings.Attribute("locked") ?? false;
+            floatingOption.Checked = (bool?)settings.Attribute("floating") ?? false;
+            ApplyFloating();
+            OpenOnStartup = !rememberVisibility || ((bool?)settings.Attribute("visible") ?? true);
+            int.TryParse((string)settings.Attribute("columns"), out iconColumns);
+            expandedSize = new Size(
+                Math.Max(iconGrid == null ? MinimumWidth : 1, (int?)settings.Attribute("width") ?? expandedSize.Width),
+                Math.Max(minimumHeight, (int?)settings.Attribute("height") ?? expandedSize.Height));
+            return true;
+        }
+        catch (IOException) { }
+        catch (System.Xml.XmlException) { }
+        catch (FormatException) { }
+        return false;
+    }
+
+    public void Save()
+    {
+        var settings = new XElement("panel", new XAttribute("name", Title),
+            new XAttribute("x", Left), new XAttribute("y", Top), new XAttribute("collapsed", collapsed),
+            new XAttribute("locked", Locked), new XAttribute("width", expandedSize.Width),
+            new XAttribute("height", expandedSize.Height), new XAttribute("floating", floatingOption.Checked));
+        if (rememberVisibility) settings.SetAttributeValue("visible", OpenOnStartup);
+        if (iconGrid != null) settings.SetAttributeValue("columns", iconColumns);
+        try { WriteXml(settingsFile, settings); }
+        catch (IOException ex) { MessageBox.Show(this, ex.Message, "无法保存窗口设置"); }
+        catch (UnauthorizedAccessException ex) { MessageBox.Show(this, ex.Message, "无法保存窗口设置"); }
+    }
+
+    internal static void WriteXml(string path, XElement document)
+    {
+        string temporary = path + ".tmp";
+        document.Save(temporary);
+        if (File.Exists(path)) File.Replace(temporary, path, null);
+        else File.Move(temporary, path);
+    }
+}

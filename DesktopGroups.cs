@@ -1,0 +1,1035 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using System.Xml.Linq;
+
+static class Program
+{
+    [STAThread]
+    static int Main(string[] args)
+    {
+        if (args.Contains("--self-test")) return RunSelfTest();
+        bool first;
+        using (var mutex = new System.Threading.Mutex(true, @"Local\DesktopGroups", out first))
+        {
+            if (!first) return 0;
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            using (var app = new DesktopGroups()) Application.Run(app);
+        }
+        return 0;
+    }
+
+    internal static string MoveItem(string source, string folder)
+    {
+        string name = Path.GetFileName(source);
+        string target = Path.Combine(folder, name);
+        if (String.Equals(source, target, StringComparison.OrdinalIgnoreCase)) return target;
+        bool directory = Directory.Exists(source);
+        if (!directory && !File.Exists(source)) throw new FileNotFoundException("找不到项目", source);
+        string stem = directory ? name : Path.GetFileNameWithoutExtension(name);
+        string extension = directory ? "" : Path.GetExtension(name);
+        for (int suffix = 2; File.Exists(target) || Directory.Exists(target); suffix++)
+            target = Path.Combine(folder, stem + " (" + suffix + ")" + extension);
+        // Rename on the same drive. Across drives, let the Windows shell handle the move.
+        if (String.Equals(Path.GetPathRoot(source), Path.GetPathRoot(target), StringComparison.OrdinalIgnoreCase))
+        {
+            if (directory) Directory.Move(source, target);
+            else File.Move(source, target);
+        }
+        else if (directory)
+            Microsoft.VisualBasic.FileIO.FileSystem.MoveDirectory(source, target);
+        else
+            Microsoft.VisualBasic.FileIO.FileSystem.MoveFile(source, target);
+        return target;
+    }
+
+    static int RunSelfTest()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "DesktopGroups-" + Guid.NewGuid().ToString("N"));
+        string desktop = Directory.CreateDirectory(Path.Combine(root, "desktop")).FullName;
+        string first = Directory.CreateDirectory(Path.Combine(root, "first")).FullName;
+        string second = Directory.CreateDirectory(Path.Combine(root, "second")).FullName;
+        try
+        {
+            string source = Path.Combine(desktop, "资料.txt");
+            File.WriteAllText(source, "original");
+            string grouped = MoveItem(source, first);
+            if (File.Exists(source) || File.ReadAllText(grouped) != "original") return 1;
+            File.WriteAllText(source, "existing");
+            string restored = MoveItem(MoveItem(grouped, second), desktop);
+            if (restored != Path.Combine(desktop, "资料 (2).txt") || File.ReadAllText(source) != "existing") return 2;
+            string directory = Directory.CreateDirectory(Path.Combine(desktop, "项目")).FullName;
+            File.WriteAllText(Path.Combine(directory, "子文件.txt"), "nested");
+            if (!File.Exists(Path.Combine(MoveItem(directory, first), "子文件.txt"))) return 3;
+            Application.EnableVisualStyles();
+            if (!IconListView.CheckOverflow()) return 16;
+            using (var app = new DesktopGroups(Path.Combine(root, "panels"), desktop))
+            {
+                try
+                {
+                    var panels = Application.OpenForms.OfType<GroupPanel>().ToArray();
+                    if (panels.Length != 2 || panels.Any(p => !p.Visible)) return 4;
+                    app.Transfer(new[] { restored }, panels[0].ItemsPath);
+                    if (!File.Exists(Path.Combine(panels[0].ItemsPath, Path.GetFileName(restored)))) return 5;
+                    string longName = "Digital Photo Professional 4 测试长名称";
+                    Directory.CreateDirectory(Path.Combine(panels[0].ItemsPath, longName));
+                    Directory.CreateDirectory(Path.Combine(panels[0].ItemsPath, "A"));
+                    panels[0].RefreshItems();
+                    var files = (IconListView)panels[0].Controls.Find("GroupIcons", true).Single();
+                    var longItem = files.Items[longName];
+                    files.Focus();
+                    files.Items.Cast<ListViewItem>().First(i => i != longItem).Focused = true;
+                    Size folded = longItem.Bounds.Size;
+                    files.SelectFromPointer(longItem);
+                    if (longItem.Bounds.Size != folded || folded.Height > files.IconCellSize.Height) return 22;
+                    var shortItem = files.Items["A"];
+                    files.SelectFromPointer(shortItem);
+                    if (shortItem.Bounds.Size != folded || longItem.Bounds.Size != folded) return 23;
+                    var button = (Button)panels[0].Controls.Find("PanelToggle", true).Single();
+                    int height = panels[0].Height;
+                    button.PerformClick();
+                    if (panels[0].Height >= height) return 6;
+                    XElement settings = XElement.Load(Path.Combine(panels[0].Folder, "panel.xml"));
+                    if (!(bool)settings.Attribute("collapsed")) return 7;
+                    button.PerformClick();
+                    if (panels[0].Height != height) return 8;
+                    var lockButton = (Button)panels[0].Controls.Find("PanelLock", true).Single();
+                    lockButton.PerformClick();
+                    if (!panels[0].Locked || lockButton.AccessibleName != "解锁分组") return 9;
+                    using (var reopened = new GroupPanel(app, panels[0].Folder))
+                        if (!reopened.Locked) return 10;
+                    lockButton.PerformClick();
+                    if (panels[0].Locked || (bool)XElement.Load(Path.Combine(panels[0].Folder, "panel.xml")).Attribute("locked")) return 11;
+                    string path = Path.Combine(panels[0].Folder, "panel.xml");
+                    settings = XElement.Load(path);
+                    settings.SetAttributeValue("width", 430);
+                    settings.SetAttributeValue("height", 310);
+                    settings.SetAttributeValue("columns", null); // A layout saved before width snapping.
+                    settings.Save(path);
+                    using (var resized = new GroupPanel(app, panels[0].Folder))
+                    {
+                        resized.Show();
+                        var grid = (IconListView)resized.Controls.Find("GroupIcons", true).Single();
+                        int step = grid.IconCellSize.Width;
+                        int columns = Math.Max(1, 430 / step);
+                        var snapped = new Size(columns * step, 310);
+                        if (resized.Size != snapped || (int?)XElement.Load(path).Attribute("columns") != columns) return 12;
+                        var resizedToggle = (Button)resized.Controls.Find("PanelToggle", true).Single();
+                        if (resizedToggle.Right > resizedToggle.Parent.ClientSize.Width) return 15;
+                        resizedToggle.PerformClick();
+                        if (resized.Width != snapped.Width || resized.Height >= 310) return 13;
+                        if (resizedToggle.Right > resizedToggle.Parent.ClientSize.Width) return 15;
+                        resizedToggle.PerformClick();
+                        if (resized.Size != snapped) return 14;
+                    }
+                    if (!CheckTodoEdits(app)) return 17;
+                    if (!CheckPanelOptions(app, panels[0], panels[1])) return 21;
+                }
+                finally { app.ExitThread(); }
+            }
+            string tasksPath = Path.Combine(root, "panels", "todos.xml");
+            var tasks = XElement.Load(tasksPath);
+            tasks.Add(new XElement("task", new XAttribute("due", "2030-02-02"), "稍后"),
+                new XElement("task", new XAttribute("due", "2030-02-01"), "先办"));
+            tasks.Save(tasksPath);
+            var appearancePath = Path.Combine(root, "panels", "appearance.xml");
+            var appearance = XElement.Load(appearancePath);
+            appearance.SetAttributeValue("glass", false);
+            appearance.Save(appearancePath);
+            using (var relaunched = new DesktopGroups(Path.Combine(root, "panels"), desktop))
+            {
+                try
+                {
+                    if (Application.OpenForms.OfType<TodoPanel>().Any(p => p.Visible)) return 18;
+                    relaunched.OpenTodos();
+                    var todo = Application.OpenForms.OfType<TodoPanel>().Single();
+                    var list = (ListView)todo.Controls.Find("TodoList", true).Single();
+                    var opacity = PanelOpacity(todo);
+                    if (opacity.Value != (opacity.Enabled ? 41 : 60) ||
+                        Application.OpenForms.OfType<GroupPanel>().Any(p => PanelOpacity(p).Value != opacity.Value)) return 26;
+                    if (Application.OpenForms.OfType<DesktopPanel>().Any(p => GlassOption(p).Checked)) return 27;
+                    if (todo.Location != new Point(32, 48) || list.Items.Count != 3
+                        || !list.Items[0].Checked || list.Items[0].Text != "复核数据 & 图表") return 19;
+                    if (list.Groups.Count != 3 || list.Items[2].Group != list.Groups[0]
+                        || list.Items[1].Group != list.Groups[1] || list.Items[0].Group != list.Groups[2]) return 24;
+                    list.Items[0].Checked = false;
+                    list.Items[2].Checked = true;
+                    var saved = XElement.Load(tasksPath);
+                    if ((bool)saved.Element("task").Attribute("done")) return 20;
+                    var earliest = saved.Elements("task").Single(task => task.Value == "先办");
+                    if (!(bool)earliest.Attribute("done") || (string)earliest.Attribute("due") != "2030-02-01") return 25;
+                }
+                finally { relaunched.ExitThread(); }
+            }
+            return 0;
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    static bool CheckTodoEdits(DesktopGroups app)
+    {
+        var todo = Application.OpenForms.OfType<TodoPanel>().Single();
+        app.OpenTodos();
+        if (Application.OpenForms.OfType<TodoPanel>().Single() != todo) return false;
+        var input = (TextBox)todo.Controls.Find("TodoInput", true).Single();
+        var submit = (Button)todo.Controls.Find("TodoSubmit", true).Single();
+        var edit = (Button)todo.Controls.Find("TodoEdit", true).Single();
+        var remove = (Button)todo.Controls.Find("TodoDelete", true).Single();
+        var list = (ListView)todo.Controls.Find("TodoList", true).Single();
+        input.Text = "  ";
+        if (submit.Enabled) return false;
+        input.Text = "  交材料 <A&B>  ";
+        submit.PerformClick();
+        input.Text = "交材料 <A&B>";
+        submit.PerformClick();
+        if (list.Items.Count != 2 || list.Items[0].Text != "交材料 <A&B>") return false;
+        list.Items[0].Checked = true;
+        list.Items[0].Selected = true;
+        input.Text = "未提交的草稿";
+        edit.PerformClick();
+        input.Text = "取消这次编辑";
+        edit.PerformClick();
+        if (input.Text != "未提交的草稿" || list.Items[0].Text != "交材料 <A&B>") return false;
+        edit.PerformClick();
+        input.Text = "复核数据 & 图表";
+        submit.PerformClick();
+        if (!list.Items[0].Checked || input.Text != "未提交的草稿") return false;
+        list.Items[1].Selected = true;
+        remove.PerformClick();
+        if (list.Items.Count != 1 || list.Items[0].Text != "复核数据 & 图表") return false;
+        todo.Location = new Point(32, 48);
+        todo.Close();
+        return !todo.Visible && !todo.IsDisposed;
+    }
+
+    static TrackBar PanelOpacity(DesktopPanel panel)
+    {
+        return ((OpacitySetting)PanelSettings(panel)["BackgroundOpacity"]).Slider;
+    }
+
+    static ToolStripMenuItem GlassOption(DesktopPanel panel)
+    {
+        return (ToolStripMenuItem)PanelSettings(panel)["GlassEffect"];
+    }
+
+    static ToolStripItemCollection PanelSettings(DesktopPanel panel)
+    {
+        var menu = panel.Controls.Find("PanelOptions", true).Single().ContextMenuStrip;
+        return ((ToolStripMenuItem)menu.Items["PanelSettings"]).DropDownItems;
+    }
+
+    static bool GlassMatches(GroupPanel panel, GroupPanel other, TodoPanel todo, bool enabled)
+    {
+        if (GlassOption(panel).Checked != enabled || GlassOption(other).Checked != enabled || GlassOption(todo).Checked != enabled) return false;
+        if (other.CompositedSurface != panel.CompositedSurface || todo.CompositedSurface != panel.CompositedSurface) return false;
+        var saved = XElement.Load(Path.Combine(Path.GetDirectoryName(panel.Folder), "appearance.xml"));
+        return (bool)saved.Attribute("glass") == enabled;
+    }
+
+    static bool CheckPanelOptions(DesktopGroups app, GroupPanel panel, GroupPanel other)
+    {
+        var menu = panel.Controls.Find("PanelOptions", true).Single().ContextMenuStrip;
+        var settings = ((ToolStripMenuItem)menu.Items["PanelSettings"]).DropDownItems;
+        var glass = (ToolStripMenuItem)settings["GlassEffect"];
+        var slider = ((OpacitySetting)settings["BackgroundOpacity"]).Slider;
+        var otherSlider = PanelOpacity(other);
+        var todo = Application.OpenForms.OfType<TodoPanel>().Single();
+        var todoSlider = PanelOpacity(todo);
+        var floating = (ToolStripMenuItem)menu.Items["FloatOnTop"];
+        bool native = panel.CompositedSurface;
+        if (slider.Value != 60 || !glass.Checked || !GlassOption(other).Checked || !GlassOption(todo).Checked
+            || floating.Checked || panel.TopMost || (panel.Region == null) != native) return false;
+        floating.PerformClick();
+        if (slider.Enabled)
+        {
+            slider.Value = 100;
+            if (panel.Opacity != 1) return false;
+            glass.PerformClick();
+            if (!GlassMatches(panel, other, todo, false)) return false;
+            slider.Value = 37;
+            if (otherSlider.Value != 37 || todoSlider.Value != 37) return false;
+            if (!panel.CompositedSurface && Math.Abs(panel.Opacity - .37) > .01) return false;
+        }
+        if (!panel.TopMost || other.TopMost) return false;
+        using (var restored = new GroupPanel(app, panel.Folder))
+        {
+            restored.ShowOnDesktop();
+            var options = restored.Controls.Find("PanelOptions", true).Single().ContextMenuStrip;
+            var appearance = ((ToolStripMenuItem)options.Items["PanelSettings"]).DropDownItems;
+            if (!restored.TopMost || !((ToolStripMenuItem)options.Items["FloatOnTop"]).Checked
+                || ((OpacitySetting)appearance["BackgroundOpacity"]).Slider.Value != slider.Value
+                || ((ToolStripMenuItem)appearance["GlassEffect"]).Checked != glass.Checked) return false;
+        }
+        if (slider.Enabled)
+        {
+            glass.PerformClick();
+            if (!GlassMatches(panel, other, todo, true)) return false;
+            otherSlider.Value = 41;
+            if (slider.Value != 41 || todoSlider.Value != 41) return false;
+        }
+        floating.PerformClick();
+        return !panel.TopMost && panel.CompositedSurface == native && glass.Checked && (panel.Region == null) == native;
+    }
+}
+
+sealed class DesktopGroups : ApplicationContext
+{
+    readonly string root;
+    readonly string desktop;
+    readonly List<GroupPanel> groups = new List<GroupPanel>();
+    readonly NotifyIcon tray;
+    readonly TodoPanel todos;
+    ListViewItem hoverSelection;
+    bool exiting;
+    bool appearancePending;
+    internal int BackgroundOpacity { get; private set; }
+    internal bool LiquidGlass { get; private set; }
+    internal event Action BackgroundOpacityChanged;
+    internal event Action LiquidGlassChanged;
+
+    public DesktopGroups(string testRoot = null, string testDesktop = null)
+    {
+        root = testRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DesktopGroups");
+        desktop = testDesktop ?? Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        Directory.CreateDirectory(root);
+        string[] folders = Directory.GetDirectories(root);
+        LoadAppearance(folders);
+        var menu = new ContextMenuStrip { Font = PanelTypography.Body };
+        menu.Items.Add("新建分组", null, (s, e) => AddGroup());
+        menu.Items.Add("显示所有分组", null, (s, e) => ShowGroups());
+        menu.Items.Add("待办事项", null, (s, e) => OpenTodos());
+        menu.Items.Add("整理桌面文件…", null, (s, e) => ImportFiles());
+        menu.Items.Add("退出", null, (s, e) => ExitThread());
+        tray = new NotifyIcon { Icon = SystemIcons.Application, Text = "桌面分组", ContextMenuStrip = menu, Visible = testRoot == null };
+        tray.DoubleClick += (s, e) => ShowGroups();
+        foreach (string folder in folders)
+            groups.Add(new GroupPanel(this, folder));
+        if (groups.Count == 0)
+        {
+            Create("工作");
+            Create("常用");
+        }
+        todos = new TodoPanel(this, root, InitialTodoBounds());
+        foreach (var group in groups) group.ShowOnDesktop();
+        if (todos.OpenOnStartup) todos.ShowOnDesktop();
+    }
+
+    static XElement ReadAppearanceSource(string path)
+    {
+        try { return XElement.Load(path); }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+        catch (System.Xml.XmlException) { return null; }
+    }
+
+    void LoadAppearance(string[] folders)
+    {
+        LiquidGlass = true;
+        var saved = ReadAppearanceSource(Path.Combine(root, "appearance.xml"));
+        int percent = 0;
+        bool opacityFromFile = saved != null && Int32.TryParse((string)saved.Attribute("opacity"), out percent);
+        if (opacityFromFile) BackgroundOpacity = Math.Max(0, Math.Min(100, percent));
+        bool glassFromFile = false;
+        if (saved != null && saved.Attribute("glass") != null)
+        {
+            bool glass;
+            if (Boolean.TryParse((string)saved.Attribute("glass"), out glass))
+            {
+                LiquidGlass = glass;
+                glassFromFile = true;
+            }
+        }
+        if (opacityFromFile && glassFromFile) return;
+
+        // Upgrade once. A saved slider value takes precedence over the older on/off setting.
+        // The newest panel that recorded a glass choice supplies the shared blur switch.
+        var paths = folders.Select(folder => Path.Combine(folder, "panel.xml"))
+            .Concat(new[] { Path.Combine(root, "todo-window.xml") }).Where(File.Exists)
+            .OrderByDescending(File.GetLastWriteTimeUtc).ThenBy(path => path, StringComparer.OrdinalIgnoreCase);
+        int? migrated = null;
+        bool opacitySettled = opacityFromFile;
+        bool glassSettled = glassFromFile;
+        foreach (string path in paths)
+        {
+            var panel = ReadAppearanceSource(path);
+            if (panel == null) continue;
+            if (!opacitySettled)
+            {
+                if (Int32.TryParse((string)panel.Attribute("opacity"), out percent))
+                {
+                    migrated = Math.Max(0, Math.Min(100, percent));
+                    opacitySettled = true;
+                }
+                else
+                {
+                    if (!migrated.HasValue && (string)panel.Attribute("opaque") == "true") migrated = 100;
+                    if (!migrated.HasValue && (string)panel.Attribute("glass") == "false") migrated = 80;
+                }
+            }
+            if (!glassSettled && panel.Attribute("glass") != null)
+            {
+                bool glass;
+                if (Boolean.TryParse((string)panel.Attribute("glass"), out glass))
+                {
+                    LiquidGlass = glass;
+                    glassSettled = true;
+                }
+            }
+            if (opacitySettled && glassSettled) break;
+        }
+        if (!opacityFromFile) BackgroundOpacity = migrated ?? 60;
+        appearancePending = true;
+        SaveAppearance();
+    }
+
+    internal void SetBackgroundOpacity(int percent)
+    {
+        if (BackgroundOpacity == percent) return;
+        BackgroundOpacity = percent;
+        appearancePending = true;
+        if (BackgroundOpacityChanged != null) BackgroundOpacityChanged();
+    }
+
+    internal void SetLiquidGlass(bool enabled)
+    {
+        if (LiquidGlass == enabled) return;
+        LiquidGlass = enabled;
+        appearancePending = true;
+        if (LiquidGlassChanged != null) LiquidGlassChanged();
+    }
+
+    internal void SaveAppearance()
+    {
+        if (!appearancePending) return;
+        try
+        {
+            DesktopPanel.WriteXml(Path.Combine(root, "appearance.xml"), new XElement("appearance",
+                new XAttribute("opacity", BackgroundOpacity), new XAttribute("glass", LiquidGlass)));
+            appearancePending = false;
+        }
+        catch (Exception ex)
+        {
+            if (!(ex is IOException || ex is UnauthorizedAccessException)) throw;
+            MessageBox.Show(ex.Message, "无法保存窗口外观", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    Rectangle InitialTodoBounds()
+    {
+        Rectangle area = Screen.PrimaryScreen.WorkingArea;
+        Size size = TodoPanel.InitialSize;
+        int left = Math.Max(area.Left, Math.Min(area.Left + SystemInformation.IconSpacingSize.Width + 16, area.Right - size.Width));
+        int top = area.Top + 16;
+        // Start beside the desktop icons and use a gap between existing panels when possible.
+        var xs = new[] { left }.Concat(groups.Select(g => g.Right + 12));
+        var ys = new[] { top }.Concat(groups.Select(g => g.Bottom + 12).OrderBy(y => y));
+        foreach (int y in ys)
+            foreach (int x in xs)
+            {
+                var candidate = new Rectangle(new Point(x, y), size);
+                if (area.Contains(candidate) && !groups.Any(g => g.Bounds.IntersectsWith(candidate)))
+                    return candidate;
+            }
+        return new Rectangle(new Point(left, top), size);
+    }
+
+    public void OpenTodos() { todos.OpenForInput(); }
+
+    internal void EnableFileHover(IconListView list)
+    {
+        list.MouseMove += SelectFileUnderPointer;
+        list.MouseDown += KeepManualSelection;
+        list.KeyDown += KeepManualSelection;
+    }
+
+    void KeepManualSelection(object sender, EventArgs e)
+    {
+        if (hoverSelection != null && hoverSelection.ListView == sender) hoverSelection = null;
+    }
+
+    void SelectFileUnderPointer(object sender, MouseEventArgs e)
+    {
+        var list = (IconListView)sender;
+        if (e.Button != MouseButtons.None || Control.MouseButtons != MouseButtons.None ||
+            Control.ModifierKeys != Keys.None || list.Capture || list.SelectedIndices.Count > 1 ||
+            (list.ContextMenuStrip != null && list.ContextMenuStrip.Visible)) return;
+
+        var hit = list.GetItemAt(e.X, e.Y);
+        if (hit == null || (hit == hoverSelection && hit.Selected)) return;
+        // Only release a selection we made. Clicked selections belong to their own panel.
+        if (hoverSelection != null && hoverSelection.ListView != null && hoverSelection.ListView != list &&
+            hoverSelection.ListView.SelectedIndices.Count == 1 && hoverSelection.Selected)
+            hoverSelection.Selected = false;
+        hoverSelection = null;
+        if (hit.Selected) return;
+        list.SelectFromPointer(hit);
+        hoverSelection = hit;
+    }
+
+    void ShowGroups()
+    {
+        foreach (var group in groups)
+        {
+            group.RefreshItems();
+            group.ShowOnDesktop();
+        }
+    }
+
+    public void AddGroup()
+    {
+        string name = Prompt("新建分组", "");
+        if (name != null) Create(name).ShowOnDesktop();
+    }
+
+    GroupPanel Create(string name)
+    {
+        var group = new GroupPanel(this, Directory.CreateDirectory(Path.Combine(root, Guid.NewGuid().ToString("N"))).FullName);
+        group.Rename(name);
+        Rectangle area = Screen.PrimaryScreen.WorkingArea;
+        const int margin = 12, gap = 14;
+        int stride = group.Width + gap;
+        int columns = Math.Max(1, (area.Width - margin + gap) / stride);
+        int index = groups.Count;
+        group.Location = new Point(area.Left + margin + index % columns * stride, area.Top + 20 + index / columns * 70);
+        group.KeepOnScreen();
+        group.Save();
+        groups.Add(group);
+        return group;
+    }
+
+    public void ImportFiles(GroupPanel group = null)
+    {
+        if (group == null)
+        {
+            if (groups.Count == 0) { AddGroup(); if (groups.Count == 0) return; }
+            using (var dialog = new Form { Text = "选择分组", Font = PanelTypography.Body, StartPosition = FormStartPosition.CenterScreen, ClientSize = new Size(310, 100), FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false })
+            {
+                var picker = new ComboBox { Left = 12, Top = 12, Width = 286, DropDownStyle = ComboBoxStyle.DropDownList };
+                picker.Items.AddRange(groups.Select(g => g.Title).Cast<object>().ToArray());
+                picker.SelectedIndex = 0;
+                var next = new Button { Text = "选择桌面文件", Left = 168, Top = 50, Width = 130, Height = dialog.Font.Height + 8, DialogResult = DialogResult.OK };
+                dialog.Controls.AddRange(new Control[] { picker, next });
+                dialog.AcceptButton = next;
+                if (dialog.ShowDialog() != DialogResult.OK) return;
+                group = groups[picker.SelectedIndex];
+            }
+        }
+        if (group.Locked)
+        {
+            MessageBox.Show(group, "请先解锁分组。", "分组已锁定");
+            return;
+        }
+        using (var picker = new OpenFileDialog { InitialDirectory = desktop, Multiselect = true, DereferenceLinks = false, Title = "选择要移入分组的桌面文件" })
+            if (picker.ShowDialog(group) == DialogResult.OK) Transfer(picker.FileNames, group.ItemsPath);
+    }
+
+    public void Transfer(IEnumerable<string> paths, string destination)
+    {
+        var errors = new List<string>();
+        foreach (string path in paths)
+        {
+            try
+            {
+                string full = Path.GetFullPath(path);
+                string parent = Path.GetDirectoryName(full);
+                string commonDesktop = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
+                bool allowed = String.Equals(parent, desktop, StringComparison.OrdinalIgnoreCase)
+                    || String.Equals(parent, commonDesktop, StringComparison.OrdinalIgnoreCase)
+                    || groups.Any(g => String.Equals(parent, g.ItemsPath, StringComparison.OrdinalIgnoreCase));
+                if (!allowed) throw new IOException("请选择桌面或分组中的项目。");
+                if (groups.Any(g => g.Locked &&
+                    (String.Equals(g.ItemsPath, parent, StringComparison.OrdinalIgnoreCase)
+                    || String.Equals(g.ItemsPath, destination, StringComparison.OrdinalIgnoreCase))))
+                    throw new IOException("请先解锁分组。");
+                Program.MoveItem(full, destination);
+            }
+            catch (Exception ex) { errors.Add(Path.GetFileName(path) + "  " + ex.Message); }
+        }
+        foreach (var group in groups) group.RefreshItems();
+        if (errors.Count > 0) MessageBox.Show(String.Join(Environment.NewLine, errors), "部分项目未能移动", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    public void Restore(IEnumerable<string> paths) { Transfer(paths, desktop); }
+
+    public void Remove(GroupPanel group)
+    {
+        if (Directory.EnumerateFileSystemEntries(group.ItemsPath).Any())
+        {
+            MessageBox.Show(group, "请先将分组内的项目移回桌面或移到其他分组。", "分组还有项目");
+            return;
+        }
+        try
+        {
+            Directory.Delete(group.ItemsPath);
+            File.Delete(Path.Combine(group.Folder, "panel.xml"));
+            Directory.Delete(group.Folder);
+            groups.Remove(group);
+            group.Dispose();
+        }
+        catch (IOException ex) { MessageBox.Show(group, ex.Message, "无法删除分组"); }
+        catch (UnauthorizedAccessException ex) { MessageBox.Show(group, ex.Message, "无法删除分组"); }
+    }
+
+    public bool Exiting { get { return exiting; } }
+
+    protected override void ExitThreadCore()
+    {
+        exiting = true;
+        SaveAppearance();
+        foreach (var group in groups) group.Close();
+        todos.Close();
+        tray.Dispose();
+        base.ExitThreadCore();
+    }
+
+    internal static string Prompt(string title, string value)
+    {
+        using (var dialog = new Form { Text = title, Font = PanelTypography.Body, StartPosition = FormStartPosition.CenterScreen, ClientSize = new Size(310, 100), FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false })
+        {
+            var input = new TextBox { Left = 12, Top = 12, Width = 286, Text = value, MaxLength = 60 };
+            var ok = new Button { Text = "确定", Left = 218, Top = 52, Width = 80, Height = dialog.Font.Height + 8, DialogResult = DialogResult.OK };
+            var cancel = new Button { Text = "取消", Left = 130, Top = 52, Width = 80, Height = dialog.Font.Height + 8, DialogResult = DialogResult.Cancel };
+            dialog.Controls.AddRange(new Control[] { input, ok, cancel });
+            dialog.AcceptButton = ok;
+            dialog.CancelButton = cancel;
+            return dialog.ShowDialog() == DialogResult.OK && input.Text.Trim().Length > 0 ? input.Text.Trim() : null;
+        }
+    }
+}
+
+class IconListView : ListView
+{
+    const int ScrollMessage = 0x1014; // LVM_SCROLL
+    internal bool GlassBackground { get; set; }
+    int wheelDelta;
+    Size iconWorkArea;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct NativeRect { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll")]
+    static extern IntPtr SendMessage(IntPtr window, int message, IntPtr x, IntPtr y);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    static extern IntPtr SendWorkArea(IntPtr window, int message, IntPtr count, ref NativeRect area);
+
+    public IconListView()
+    {
+        BorderStyle = BorderStyle.None;
+        DoubleBuffered = true;
+    }
+
+    internal Size IconCellSize
+    {
+        get
+        {
+            long spacing = SendMessage(Handle, 0x1033, IntPtr.Zero, IntPtr.Zero).ToInt64(); // LVM_GETITEMSPACING
+            int width = (int)(spacing & 0xffff), height = (int)((spacing >> 16) & 0xffff);
+            return width > 0 && height > 0 ? new Size(width, height) : SystemInformation.IconSpacingSize;
+        }
+    }
+
+    internal void UpdateIconWorkArea()
+    {
+        if (View != View.LargeIcon || !IsHandleCreated || Width < 1) return;
+        Size cell = IconCellSize;
+        int columns = Math.Max(1, Width / cell.Width);
+        long rows = Math.Max(1L, (Items.Count + (long)columns - 1) / columns);
+        // Use the full grid so rows wrap at the chosen column count even when they overflow vertically.
+        var size = new Size(columns * cell.Width, (int)Math.Min(int.MaxValue, rows * cell.Height));
+        if (size == iconWorkArea) return;
+        iconWorkArea = size;
+        var area = new NativeRect { Right = size.Width, Bottom = size.Height };
+        SendWorkArea(Handle, 0x1041, new IntPtr(1), ref area); // LVM_SETWORKAREAS
+    }
+
+    internal void FitFileCaptions()
+    {
+        if (View != View.LargeIcon || !IsHandleCreated || LargeImageList == null || Items.Count == 0) return;
+        // Fit the native item text too: Windows uses it to enlarge the focused item's hit box.
+        // Name keeps the full display name for remeasurement and Tag keeps the launch path.
+        Size cell = IconCellSize;
+        int width = Math.Max(1, cell.Width - 6);
+        using (var g = CreateGraphics())
+        {
+            const TextFormatFlags flags = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding |
+                TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl;
+            var limit = new Size(width, int.MaxValue);
+            int lineHeight = TextRenderer.MeasureText(g, "Ag", Font, limit, flags).Height;
+            int lines = Math.Max(1, Math.Min(2, (cell.Height - LargeImageList.ImageSize.Height - 6) / lineHeight));
+            Func<string, bool> fits = value =>
+            {
+                Size size = TextRenderer.MeasureText(g, value, Font, limit, flags);
+                return size.Width <= width && size.Height <= lines * lineHeight;
+            };
+            foreach (ListViewItem item in Items)
+            {
+                string name = item.Name;
+                if (name.Length == 0) continue;
+                string caption = name;
+                if (!fits(name))
+                {
+                    int[] starts = StringInfo.ParseCombiningCharacters(name);
+                    int low = 0, high = starts.Length - 1;
+                    while (low < high)
+                    {
+                        int mid = (low + high + 1) / 2;
+                        if (fits(name.Substring(0, starts[mid]).TrimEnd() + "…")) low = mid;
+                        else high = mid - 1;
+                    }
+                    caption = name.Substring(0, starts[low]).TrimEnd() + "…";
+                }
+                if (item.Text != caption) item.Text = caption;
+                if (lines == 2)
+                {
+                    // The native list sizes both its selection and repaint area from the label.
+                    // A space keeps an otherwise empty second line in the display caption.
+                    int labelHeight = item.GetBounds(ItemBoundsPortion.Label).Height;
+                    if (labelHeight > 0 && labelHeight < 2 * lineHeight) item.Text = caption + "\r\n ";
+                }
+            }
+        }
+    }
+
+    protected override void OnFontChanged(EventArgs e)
+    {
+        base.OnFontChanged(e);
+        FitFileCaptions();
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        iconWorkArea = Size.Empty;
+        FitFileCaptions();
+        UpdateIconWorkArea();
+    }
+
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        UpdateIconWorkArea();
+    }
+
+    internal void SelectFromPointer(ListViewItem item)
+    {
+        // Hover only changes a single selection. Leave all other tiles out of the update region.
+        if (SelectedItems.Count == 1) SelectedItems[0].Selected = false;
+        item.Selected = true;
+        item.Focused = true;
+        // Set the native Shift-selection anchor without giving the window keyboard focus.
+        const int setSelectionMark = 0x1043;
+        SendMessage(Handle, setSelectionMark, IntPtr.Zero, new IntPtr(item.Index));
+    }
+
+    protected override void OnDrawItem(DrawListViewItemEventArgs e)
+    {
+        if (View == View.LargeIcon) DrawGlassItem(e.Graphics, e.Item, true);
+        else base.OnDrawItem(e);
+    }
+
+    protected override void OnDrawSubItem(DrawListViewSubItemEventArgs e)
+    {
+        if (View == View.Details && e.ColumnIndex == 0) DrawGlassItem(e.Graphics, e.Item, false);
+        else base.OnDrawSubItem(e);
+    }
+
+    void DrawGlassItem(Graphics target, ListViewItem item, bool tile)
+    {
+        Rectangle row = item.Bounds;
+        Rectangle text = item.GetBounds(ItemBoundsPortion.Label);
+        Rectangle image = item.GetBounds(ItemBoundsPortion.Icon);
+        text.Offset(-row.X, -row.Y);
+        image.Offset(-row.X, -row.Y);
+        GlassMaterial.PaintLayer(target, row, g =>
+        {
+            if (!GlassBackground) g.Clear(BackColor);
+            bool selected = item.Selected && (Focused || !HideSelection);
+            bool contrastSelection = selected && SystemInformation.HighContrast;
+            if (selected)
+            {
+                // A wide caption can extend past the icon slot by one pixel.
+                var bounds = tile ? new RectangleF(image.X + 2, 1, image.Width - 4, row.Height - 2)
+                    : new RectangleF(1, 2, row.Width - 2, row.Height - 4);
+                using (var selection = GlassMaterial.Rounded(bounds, 8))
+                using (var fill = new SolidBrush(contrastSelection ? SystemColors.Highlight :
+                    tile ? Color.FromArgb(60, 204, 228, 251) : Color.FromArgb(36, 173, 217, 209)))
+                using (var edge = new Pen(contrastSelection ? SystemColors.HighlightText :
+                    tile ? Color.FromArgb(115, 213, 236, 255) : Color.FromArgb(67, 188, 224, 214)))
+                {
+                    g.FillPath(fill, selection);
+                    g.DrawPath(edge, selection);
+                }
+            }
+            if (tile && LargeImageList != null && item.ImageIndex >= 0 && item.ImageIndex < LargeImageList.Images.Count)
+            {
+                using (var icon = LargeImageList.Images[item.ImageIndex])
+                    g.DrawImageUnscaled(icon, image.X + (image.Width - icon.Width) / 2, image.Y + (image.Height - icon.Height) / 2);
+            }
+            if (!tile && CheckBoxes)
+            {
+                int side = Math.Min(22, Math.Max(14, Font.Height * 2 / 3));
+                text.X = Math.Max(side + 7, text.X);
+                text.Width = Math.Max(1, row.Width - text.X - 3);
+                var box = new RectangleF(Math.Max(1, (text.X - side) / 2f), (row.Height - side) / 2f, side, side);
+                using (var fill = new SolidBrush(item.Checked ? Color.FromArgb(238, 175, 220, 207) : Color.FromArgb(17, 230, 242, 248)))
+                using (var edge = new Pen(item.Checked ? Color.FromArgb(208, 240, 225) : Color.FromArgb(190, 199, 220, 226), 1.4f))
+                {
+                    g.FillEllipse(fill, box);
+                    g.DrawEllipse(edge, box);
+                }
+                text.X += 5;
+                text.Width = Math.Max(1, row.Width - text.X - 3);
+                if (item.Checked)
+                {
+                    using (var tick = new Pen(Color.FromArgb(36, 67, 74), 2f) { LineJoin = LineJoin.Round })
+                        g.DrawLines(tick, new[] { new PointF(box.X + side * .21f, box.Y + side * .50f),
+                            new PointF(box.X + side * .43f, box.Y + side * .70f),
+                            new PointF(box.X + side * .80f, box.Y + side * .28f) });
+                }
+            }
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            using (var format = new StringFormat(StringFormat.GenericTypographic))
+            using (var ink = new SolidBrush(contrastSelection ? SystemColors.HighlightText : item.ForeColor))
+            using (var shadow = new SolidBrush(Color.FromArgb(86, 13, 22, 35)))
+            {
+                format.Trimming = StringTrimming.EllipsisCharacter;
+                format.Alignment = tile ? StringAlignment.Center : StringAlignment.Near;
+                format.LineAlignment = tile ? StringAlignment.Near : StringAlignment.Center;
+                format.FormatFlags = tile ? StringFormatFlags.LineLimit : StringFormatFlags.NoWrap;
+                var beneath = text;
+                beneath.Offset(0, 1);
+                g.DrawString(item.Text, item.Font, shadow, beneath, format);
+                g.DrawString(item.Text, item.Font, ink, text, format);
+            }
+        });
+    }
+
+    internal static bool CheckOverflow()
+    {
+        using (var form = new Form { ClientSize = new Size(200, 120) })
+        using (var icons = new IconListView { Dock = DockStyle.Fill, View = View.LargeIcon })
+        {
+            form.Controls.Add(icons);
+            for (int i = 0; i < 60; i++) icons.Items.Add("Item " + i);
+            form.Show();
+            icons.Refresh();
+            int oldTop = icons.GetItemRect(0).Top;
+            bool fullClient = icons.ClientSize == icons.Size;
+            icons.ClientSizeChanged += (s, e) => { if (icons.ClientSize != icons.Size) fullClient = false; };
+            icons.OnMouseWheel(new HandledMouseEventArgs(MouseButtons.None, 0, 0, 0, -120));
+            return fullClient && icons.ClientSize == icons.Size
+                && (SystemInformation.MouseWheelScrollLines == 0 || icons.GetItemRect(0).Top < oldTop);
+        }
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        // Keep the native scroll range, but give the entire borderless HWND to the items.
+        // This leaves no non-client strip for Windows to draw during a scroll or resize.
+        const int calculateNonClient = 0x0083, hitTest = 0x0084, paintNonClient = 0x0085;
+        if (message.Msg == calculateNonClient || message.Msg == paintNonClient)
+        {
+            message.Result = IntPtr.Zero;
+            return;
+        }
+        if (message.Msg == hitTest)
+        {
+            // The last column and bottom row also receive normal item input.
+            message.Result = new IntPtr(1); // HTCLIENT
+            return;
+        }
+        base.WndProc(ref message);
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        // Accumulate high-resolution wheel input and move the native list by the user's wheel setting.
+        if (e is HandledMouseEventArgs) ((HandledMouseEventArgs)e).Handled = true;
+        base.OnMouseWheel(e);
+        int lines = SystemInformation.MouseWheelScrollLines;
+        wheelDelta += e.Delta;
+        int steps = wheelDelta / 120;
+        wheelDelta %= 120;
+        if (steps != 0 && lines != 0)
+        {
+            int pixels = lines < 0 ? ClientSize.Height : lines * Font.Height;
+            SendMessage(Handle, ScrollMessage, IntPtr.Zero, new IntPtr(-steps * pixels));
+        }
+    }
+}
+
+sealed class GroupPanel : DesktopPanel
+{
+    readonly DesktopGroups app;
+    readonly IconListView list;
+    readonly Label empty;
+    readonly ImageList icons = new ImageList { ImageSize = new Size(48, 48), ColorDepth = ColorDepth.Depth32Bit };
+
+    public string Folder { get; private set; }
+    public string ItemsPath { get; private set; }
+
+    public GroupPanel(DesktopGroups app, string folder)
+        : base(app, Path.Combine(folder, "panel.xml"), "桌面分组", "分组", new Rectangle(15, 20, 296, 226), 115)
+    {
+        this.app = app;
+        Folder = folder;
+        ItemsPath = Directory.CreateDirectory(Path.Combine(folder, "items")).FullName;
+        PanelMenu.Items.Add("重命名", null, (s, e) => { string name = DesktopGroups.Prompt("重命名分组", Title); if (name != null) Rename(name); });
+        var import = PanelMenu.Items.Add("添加桌面文件…", null, (s, e) => app.ImportFiles(this));
+        var restore = PanelMenu.Items.Add("全部移回桌面", null, (s, e) => app.Restore(Directory.GetFileSystemEntries(ItemsPath)));
+        PanelMenu.Items.Add("新建分组", null, (s, e) => app.AddGroup());
+        PanelMenu.Items.Add("待办事项", null, (s, e) => app.OpenTodos());
+        var remove = PanelMenu.Items.Add("删除空分组", null, (s, e) => app.Remove(this));
+        PanelMenu.Opening += (s, e) => { import.Enabled = restore.Enabled = remove.Enabled = !Locked; };
+
+        list = new IconListView { Name = "GroupIcons", AccessibleName = "分组图标",
+            Dock = DockStyle.Fill, View = View.LargeIcon, LargeImageList = icons, Activation = ItemActivation.Standard,
+            BorderStyle = BorderStyle.None, BackColor = SurfaceColor, ForeColor = TextColor, HideSelection = false };
+        empty = new GlassLabel { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
+            ForeColor = Color.FromArgb(219, 221, 229), BackColor = SurfaceColor };
+        LockChanged += (s, e) => UpdateEmptyText();
+        ContentArea.Controls.Add(list);
+        ContentArea.Controls.Add(empty);
+        var itemMenu = new ContextMenuStrip { Font = PanelTypography.Body };
+        itemMenu.Items.Add("打开", null, (s, e) => OpenSelected());
+        itemMenu.Items.Add("移回桌面", null, (s, e) => app.Restore(SelectedPaths()));
+        itemMenu.Opening += (s, e) =>
+        {
+            e.Cancel = list.SelectedItems.Count == 0;
+            itemMenu.Items[1].Enabled = !Locked;
+        };
+        list.ContextMenuStrip = itemMenu;
+        app.EnableFileHover(list);
+        list.ItemActivate += (s, e) => OpenSelected();
+        list.ItemDrag += (s, e) =>
+        {
+            if (Locked) return;
+            var paths = SelectedPaths();
+            if (paths.Length > 0)
+                list.DoDragDrop(new DataObject(DataFormats.FileDrop, paths), DragDropEffects.Move);
+        };
+        EnableFileDrop(this);
+        Disposed += (s, e) => { icons.Dispose(); itemMenu.Dispose(); };
+        RestoreLayout(list);
+        UpdateEmptyText();
+        RefreshItems();
+    }
+
+    void UpdateEmptyText() { empty.Text = Locked ? "分组已锁定" : "把桌面图标拖到这里"; }
+
+    void EnableFileDrop(Control target)
+    {
+        target.AllowDrop = true;
+        target.DragEnter += (s, e) =>
+            e.Effect = !Locked && e.Data.GetDataPresent(DataFormats.FileDrop) && (e.AllowedEffect & DragDropEffects.Move) != 0 ? DragDropEffects.Move : DragDropEffects.None;
+        target.DragDrop += (s, e) =>
+        {
+            var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (!Locked && paths != null) app.Transfer(paths, ItemsPath);
+        };
+        foreach (Control child in target.Controls) EnableFileDrop(child);
+    }
+
+    void OpenSelected()
+    {
+        foreach (string path in SelectedPaths())
+        {
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true }); }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, "无法打开项目"); }
+        }
+    }
+
+    string[] SelectedPaths() { return list.SelectedItems.Cast<ListViewItem>().Select(item => (string)item.Tag).ToArray(); }
+
+    public void RefreshItems()
+    {
+        list.BeginUpdate();
+        try
+        {
+            list.Items.Clear();
+            icons.Images.Clear();
+            foreach (string path in Directory.GetFileSystemEntries(ItemsPath).OrderBy(p => Path.GetFileName(p), StringComparer.CurrentCultureIgnoreCase))
+            {
+                using (Icon icon = ShellIcon(path))
+                using (Bitmap bitmap = icon.ToBitmap())
+                    icons.Images.Add(new Bitmap(bitmap));
+                string name = Path.GetFileName(path);
+                if (String.Equals(Path.GetExtension(name), ".lnk", StringComparison.OrdinalIgnoreCase) && !Directory.Exists(path))
+                    name = Path.GetFileNameWithoutExtension(name);
+                list.Items.Add(new ListViewItem(name, icons.Images.Count - 1) { Name = name, Tag = path });
+            }
+            list.Visible = list.Items.Count > 0;
+            empty.Visible = list.Items.Count == 0;
+        }
+        finally { list.EndUpdate(); }
+        list.FitFileCaptions();
+        list.UpdateIconWorkArea();
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct ShellFileInfo
+    {
+        public IntPtr Icon;
+        public int Index;
+        public uint Attributes;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string DisplayName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)] public string TypeName;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SHGetFileInfo(string path, uint attributes, out ShellFileInfo info, uint size, uint flags);
+
+    [DllImport("user32.dll")]
+    static extern bool DestroyIcon(IntPtr icon);
+
+    [DllImport("shell32.dll")]
+    static extern int SHGetImageList(int size, ref Guid interfaceId, out IntPtr imageList);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int GetImageListIcon(IntPtr imageList, int index, uint flags, out IntPtr icon);
+
+    static Icon ShellIcon(string path)
+    {
+        ShellFileInfo info;
+        uint infoSize = (uint)Marshal.SizeOf(typeof(ShellFileInfo));
+        const uint systemIconIndex = 0x4000;
+        const int extraLarge = 2;
+        const uint transparent = 1;
+        if (SHGetFileInfo(path, 0, out info, infoSize, systemIconIndex) != IntPtr.Zero)
+        {
+            var interfaceId = new Guid("46EB5926-582E-4017-9FDF-E8998DAA0950");
+            IntPtr imageList;
+            if (SHGetImageList(extraLarge, ref interfaceId, out imageList) >= 0 && imageList != IntPtr.Zero)
+            {
+                try
+                {
+                    // Slot 10 is IImageList::GetIcon, including the three IUnknown slots.
+                    IntPtr method = Marshal.ReadIntPtr(Marshal.ReadIntPtr(imageList), 10 * IntPtr.Size);
+                    var getIcon = (GetImageListIcon)Marshal.GetDelegateForFunctionPointer(method, typeof(GetImageListIcon));
+                    IntPtr icon;
+                    if (getIcon(imageList, info.Index, transparent, out icon) >= 0 && icon != IntPtr.Zero)
+                        return CloneShellIcon(icon);
+                }
+                finally { Marshal.Release(imageList); }
+            }
+        }
+
+        SHGetFileInfo(path, 0, out info, infoSize, 0x100);
+        return info.Icon == IntPtr.Zero ? (Icon)SystemIcons.Application.Clone() : CloneShellIcon(info.Icon);
+    }
+
+    static Icon CloneShellIcon(IntPtr icon)
+    {
+        try { return (Icon)Icon.FromHandle(icon).Clone(); }
+        finally { DestroyIcon(icon); }
+    }
+}
