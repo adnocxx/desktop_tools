@@ -12,6 +12,11 @@ static class PanelTypography
     internal static readonly Font Title = Create("Noto Sans SC Medium", 10.25f, FontStyle.Bold);
     internal static readonly Font Caption = Create("Noto Sans SC", 7.75f, FontStyle.Regular);
 
+    internal static Font Sized(float points)
+    {
+        return Create("Noto Sans SC", points, FontStyle.Regular);
+    }
+
     static Font Create(string familyName, float points, FontStyle fallbackStyle)
     {
         try
@@ -82,6 +87,7 @@ abstract class DesktopPanel : Form
     readonly List<GlassButton> glassButtons = new List<GlassButton>();
     IconListView iconGrid;
     int iconColumns;
+    bool iconMetricsAdjusted;
     bool materialReady, applyingMaterial, transparencyAllowed, changingLayer;
     int repairAttempts;
     System.Windows.Forms.Timer repairTimer;
@@ -313,7 +319,7 @@ abstract class DesktopPanel : Form
         var grip = new GlassLabel { Name = "PanelResizeGrip", Text = "⋰", ForeColor = Color.FromArgb(177, 182, 196),
             TextAlign = ContentAlignment.MiddleCenter, Dock = DockStyle.Right, Width = 28,
             Cursor = Cursors.SizeNWSE, AccessibleName = "调整" + panelKind + "大小" };
-        Hints.SetToolTip(grip, "拖动调整大小");
+        Hints.SetToolTip(grip, "拖动调整大小，边缘会吸附到旁边的窗口");
         resizeStrip.Controls.Add(grip);
         body.Controls.Add(ContentArea);
         body.Controls.Add(resizeStrip);
@@ -359,7 +365,7 @@ abstract class DesktopPanel : Form
         }
         KeepOnScreen();
         bool adjustedGrid = grid != null && loaded && (savedColumns != iconColumns || savedWidth != expandedSize.Width);
-        if (adjustedGrid || (rememberVisibility && !File.Exists(settingsFile))) Save();
+        if (adjustedGrid || iconMetricsAdjusted || (rememberVisibility && !File.Exists(settingsFile))) Save();
     }
 
     void AddColumnMenu()
@@ -372,7 +378,7 @@ abstract class DesktopPanel : Form
         PanelMenu.Items.Insert(0, widths);
         PanelMenu.Items.Insert(1, lockItem);
         PanelMenu.Items.Insert(2, foldItem);
-        Hints.SetToolTip(resizeStrip.Controls["PanelResizeGrip"], "拖动调整大小，宽度按整列变化");
+        Hints.SetToolTip(resizeStrip.Controls["PanelResizeGrip"], "拖动调整大小。靠近其他窗口时边缘会吸附，左右留出一点空隙");
         header.SizeChanged += (s, e) => FitHeaderButtons();
         FitHeaderButtons();
         PanelMenu.Opening += (s, e) =>
@@ -397,6 +403,7 @@ abstract class DesktopPanel : Form
                 {
                     if (Locked || iconColumns == count) return;
                     iconColumns = count;
+                    ApplyIconColumnWidth();
                     KeepOnScreen();
                     Save();
                 }));
@@ -417,6 +424,28 @@ abstract class DesktopPanel : Form
     {
         iconColumns = Math.Max(1, Math.Min(columns, availableWidth / cellWidth));
         return iconColumns * cellWidth;
+    }
+
+    internal void ApplyIconColumnWidth()
+    {
+        if (iconGrid == null) return;
+        int cell = iconGrid.IconCellSize.Width;
+        int available = Screen.FromPoint(Location).WorkingArea.Width;
+        expandedSize = new Size(FitColumnWidth(Math.Max(1, iconColumns), available, cell), expandedSize.Height);
+    }
+
+    int PreserveIconWidth(int availableWidth)
+    {
+        int cell = Math.Max(1, iconGrid.IconCellSize.Width);
+        int width = expandedSize.Width;
+        if (width > availableWidth)
+        {
+            int columns = availableWidth / cell;
+            width = columns < 1 ? Math.Min(cell, Math.Max(1, availableWidth)) : columns * cell;
+        }
+        if (width < 1) width = Math.Min(cell, Math.Max(1, availableWidth));
+        iconColumns = Math.Max(1, width / cell);
+        return width;
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -515,15 +544,30 @@ abstract class DesktopPanel : Form
             Point pointer = grip.PointToScreen(e.Location);
             Rectangle area = Screen.FromPoint(Location).WorkingArea;
             int requested = original.Width + pointer.X - origin.X;
+            int requestedHeight = original.Height + pointer.Y - origin.Y;
             int available = area.Right - Left;
+            var proposed = new Rectangle(Left, Top, requested, requestedHeight);
+            Rectangle snapped = SnapResizeToOthers(proposed);
+            bool widthSnapped = snapped.Right != proposed.Right;
+            bool heightSnapped = snapped.Bottom != proposed.Bottom;
             int width;
-            if (iconGrid != null)
+            if (widthSnapped)
+            {
+                int minWidth = iconGrid != null ? iconGrid.IconCellSize.Width : MinimumWidth;
+                width = Math.Max(minWidth, Math.Min(snapped.Width, Math.Max(minWidth, available)));
+                if (iconGrid != null)
+                    iconColumns = Math.Max(1, width / Math.Max(1, iconGrid.IconCellSize.Width));
+            }
+            else if (iconGrid != null)
             {
                 int cell = iconGrid.IconCellSize.Width;
                 width = FitColumnWidth((requested + cell / 2) / cell, available, cell);
             }
             else width = Math.Max(MinimumWidth, Math.Min(requested, available));
-            int height = Math.Max(minimumHeight, Math.Min(original.Height + pointer.Y - origin.Y, area.Bottom - Top));
+            int room = Math.Max(minimumHeight, area.Bottom - Top);
+            int height = heightSnapped
+                ? Math.Max(minimumHeight, Math.Min(snapped.Height, room))
+                : Math.Max(minimumHeight, Math.Min(requestedHeight, room));
             expandedSize = new Size(width, height);
             if (Size != expandedSize) Size = expandedSize;
         };
@@ -546,7 +590,8 @@ abstract class DesktopPanel : Form
         {
             if (Locked || !header.Capture || e.Button != MouseButtons.Left) return;
             Point pointer = Cursor.Position;
-            Location = new Point(original.X + pointer.X - origin.X, original.Y + pointer.Y - origin.Y);
+            var proposed = new Point(original.X + pointer.X - origin.X, original.Y + pointer.Y - origin.Y);
+            Location = SnapToOtherGroups(proposed);
         };
         header.MouseUp += (s, e) =>
         {
@@ -556,6 +601,125 @@ abstract class DesktopPanel : Form
             Save();
         };
         header.DoubleClick += (s, e) => Toggle();
+    }
+
+    Point SnapToOtherGroups(Point proposed)
+    {
+        if (!(this is GroupPanel)) return proposed;
+        var others = new List<Rectangle>();
+        foreach (Form form in Application.OpenForms)
+        {
+            var group = form as GroupPanel;
+            if (group == null || group == this || !group.Visible) continue;
+            others.Add(group.Bounds);
+        }
+        if (others.Count == 0) return proposed;
+        return SnapEdges(new Rectangle(proposed, Size), others.ToArray(), SnapReach, SnapGap);
+    }
+
+    Rectangle SnapResizeToOthers(Rectangle proposed)
+    {
+        var others = new List<Rectangle>();
+        foreach (Form form in Application.OpenForms)
+        {
+            var panel = form as DesktopPanel;
+            if (panel == null || panel == this || !panel.Visible) continue;
+            others.Add(panel.Bounds);
+        }
+        if (others.Count == 0) return proposed;
+        return SnapResize(proposed, others.ToArray(), SnapReach, SnapGap);
+    }
+
+    const int SnapReach = 12;
+    const int SnapGap = 8;
+
+    // Match edges. Windows that sit beside or above one another keep a small gap instead of touching.
+    // The top edge follows the nearest window on the right, not one further along the row.
+    internal static Point SnapEdges(Rectangle moving, Rectangle[] others, int limit, int gap)
+    {
+        int x = moving.X, y = moving.Y;
+        int bestX = limit + 1, bestY = limit + 1;
+        int bestRightVertical = int.MaxValue;
+        bool followRight = false;
+        Rectangle rightNeighbor = Rectangle.Empty;
+        foreach (Rectangle other in others)
+        {
+            int besideRight = other.Left - moving.Width - gap;
+            int[] xs = {
+                other.Left, other.Right - moving.Width,
+                other.Right + gap, besideRight };
+            for (int i = 0; i < xs.Length; i++)
+            {
+                int edge = xs[i];
+                int distance = Math.Abs(edge - moving.X);
+                bool rightSide = i == 3;
+                int vertical = Math.Abs(other.Top - moving.Y);
+                bool closer = distance < Math.Abs(bestX);
+                bool sameX = distance == Math.Abs(bestX);
+                bool preferRight = sameX && rightSide && !followRight;
+                bool nearerRow = rightSide && followRight && sameX && vertical < bestRightVertical;
+                if (distance <= limit && (closer || preferRight || nearerRow))
+                {
+                    bestX = edge - moving.X;
+                    x = edge;
+                    followRight = rightSide;
+                    if (rightSide)
+                    {
+                        rightNeighbor = other;
+                        bestRightVertical = vertical;
+                    }
+                    else bestRightVertical = int.MaxValue;
+                }
+            }
+            int[] ys = {
+                other.Top, other.Bottom - moving.Height,
+                other.Bottom + gap, other.Top - moving.Height - gap };
+            foreach (int edge in ys)
+            {
+                int distance = Math.Abs(edge - moving.Y);
+                if (distance <= limit && distance < Math.Abs(bestY))
+                {
+                    bestY = edge - moving.Y;
+                    y = edge;
+                }
+            }
+        }
+        if (followRight) y = rightNeighbor.Top;
+        return new Point(x, y);
+    }
+
+    // Resize keeps the top-left corner. The right and bottom edges align, and stop a small gap short of the next window.
+    internal static Rectangle SnapResize(Rectangle moving, Rectangle[] others, int limit, int gap)
+    {
+        int right = moving.Right;
+        int bottom = moving.Bottom;
+        int bestX = limit + 1, bestY = limit + 1;
+        int snappedRight = right, snappedBottom = bottom;
+        foreach (Rectangle other in others)
+        {
+            int[] rights = { other.Right, other.Left - gap };
+            foreach (int edge in rights)
+            {
+                int distance = Math.Abs(edge - right);
+                if (distance <= limit && distance < Math.Abs(bestX))
+                {
+                    bestX = edge - right;
+                    snappedRight = edge;
+                }
+            }
+            int[] bottoms = { other.Bottom, other.Top - gap };
+            foreach (int edge in bottoms)
+            {
+                int distance = Math.Abs(edge - bottom);
+                if (distance <= limit && distance < Math.Abs(bestY))
+                {
+                    bestY = edge - bottom;
+                    snappedBottom = edge;
+                }
+            }
+        }
+        return new Rectangle(moving.Left, moving.Top,
+            Math.Max(1, snappedRight - moving.Left), Math.Max(1, snappedBottom - moving.Top));
     }
 
     void UpdateCorners()
@@ -754,7 +918,7 @@ abstract class DesktopPanel : Form
     {
         Rectangle area = (iconGrid == null ? Screen.FromRectangle(Bounds) : Screen.FromPoint(Location)).WorkingArea;
         int width = iconGrid == null ? Math.Min(expandedSize.Width, Math.Max(MinimumWidth, area.Width))
-            : FitColumnWidth(iconColumns, area.Width, iconGrid.IconCellSize.Width);
+            : PreserveIconWidth(area.Width);
         expandedSize = new Size(
             width,
             Math.Min(expandedSize.Height, Math.Max(minimumHeight, area.Height)));
@@ -801,6 +965,7 @@ abstract class DesktopPanel : Form
             expandedSize = new Size(
                 Math.Max(iconGrid == null ? MinimumWidth : 1, (int?)settings.Attribute("width") ?? expandedSize.Width),
                 Math.Max(minimumHeight, (int?)settings.Attribute("height") ?? expandedSize.Height));
+            ReadPanelSettings(settings);
             return true;
         }
         catch (IOException) { }
@@ -808,6 +973,19 @@ abstract class DesktopPanel : Form
         catch (FormatException) { }
         return false;
     }
+
+    protected virtual void ReadPanelSettings(XElement settings) { }
+
+    protected void FitStoredWidthToCell(int cellWidth)
+    {
+        if (cellWidth < 1 || iconColumns < 1) return;
+        int fitted = Math.Max(1, (expandedSize.Width + cellWidth / 2) / cellWidth);
+        if (fitted == iconColumns) return;
+        iconColumns = fitted;
+        iconMetricsAdjusted = true;
+    }
+
+    protected virtual void WritePanelSettings(XElement settings) { }
 
     public void Save()
     {
@@ -817,6 +995,7 @@ abstract class DesktopPanel : Form
             new XAttribute("height", expandedSize.Height), new XAttribute("floating", floatingOption.Checked));
         if (rememberVisibility) settings.SetAttributeValue("visible", OpenOnStartup);
         if (iconGrid != null) settings.SetAttributeValue("columns", iconColumns);
+        WritePanelSettings(settings);
         try { WriteXml(settingsFile, settings); }
         catch (IOException ex) { MessageBox.Show(this, ex.Message, "无法保存窗口设置"); }
         catch (UnauthorizedAccessException ex) { MessageBox.Show(this, ex.Message, "无法保存窗口设置"); }

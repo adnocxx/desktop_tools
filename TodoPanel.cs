@@ -12,6 +12,7 @@ using System.Xml.Linq;
 sealed class TodoPanel : DesktopPanel
 {
     internal static readonly Size InitialSize = new Size(380, 304);
+    static readonly float[] FontSteps = { 8.75f, 11f, 13f, 16f };
 
     sealed class Entry
     {
@@ -71,7 +72,11 @@ sealed class TodoPanel : DesktopPanel
     readonly Label empty;
     readonly Label status;
     readonly Panel footer;
-    readonly Font completedFont;
+    Font completedFont;
+    readonly Panel composer;
+    ImageList rowSize;
+    Font ownedFont;
+    int fontStep;
     readonly ToolStripItem retry;
     ListViewItem editing;
     string draftBeforeEdit = "";
@@ -91,7 +96,7 @@ sealed class TodoPanel : DesktopPanel
         int buttonWidth = Math.Max(52, TextRenderer.MeasureText("保存", Font).Width + 12);
         int buttonHeight = Math.Max(32, Font.Height + 10);
 
-        var composer = new Panel { Dock = DockStyle.Top, Height = buttonHeight + 20,
+        composer = new Panel { Dock = DockStyle.Top, Height = buttonHeight + 20,
             Padding = new Padding(16, 11, 16, 9), BackColor = SurfaceColor };
         var field = new Panel { Dock = DockStyle.Fill, BackColor = HeaderColor, Padding = new Padding(10, 2, 4, 2) };
         var editor = new Panel { Dock = DockStyle.Fill, BackColor = HeaderColor };
@@ -153,7 +158,7 @@ sealed class TodoPanel : DesktopPanel
         footer.Controls.Add(remove);
 
         var listArea = new Panel { Dock = DockStyle.Fill, Padding = new Padding(16, 0, 16, 0) };
-        var rowSize = new ImageList { ImageSize = new Size(1, Math.Max(30, Font.Height + 12)) };
+        rowSize = new ImageList { ImageSize = new Size(1, Math.Max(30, Font.Height + 12)) };
         list = new DueListView { Name = "TodoList", AccessibleName = "待办列表", Dock = DockStyle.Fill,
             View = View.Details, HeaderStyle = ColumnHeaderStyle.None, BorderStyle = BorderStyle.None,
             CheckBoxes = true, FullRowSelect = true, MultiSelect = false, HideSelection = false,
@@ -171,6 +176,21 @@ sealed class TodoPanel : DesktopPanel
         ContentArea.Controls.Add(footer);
         ContentArea.Controls.Add(composer);
 
+        var fontSizes = new ToolStripMenuItem("字体大小") { Name = "FontSize" };
+        string[] fontLabels = { "标准", "较大", "大", "特大" };
+        for (int i = 0; i < fontLabels.Length; i++)
+        {
+            int step = i;
+            var choice = new ToolStripMenuItem(fontLabels[i]);
+            choice.Click += (s, e) => SetFontStep(step);
+            fontSizes.DropDownItems.Add(choice);
+        }
+        fontSizes.DropDownOpening += (s, e) =>
+        {
+            for (int i = 0; i < fontSizes.DropDownItems.Count; i++)
+                ((ToolStripMenuItem)fontSizes.DropDownItems[i]).Checked = i == fontStep;
+        };
+        PanelMenu.Items.Add(fontSizes);
         retry = PanelMenu.Items.Add("重新读取待办", null, (s, e) => LoadEntries());
         PanelMenu.Items.Add("隐藏待办窗口", null, (s, e) => HidePanel());
         submit.Click += (s, e) => SubmitEntry();
@@ -190,9 +210,69 @@ sealed class TodoPanel : DesktopPanel
             if (e.KeyCode == Keys.F2) { e.SuppressKeyPress = true; EditSelected(); }
             if (e.KeyCode == Keys.Delete) { e.SuppressKeyPress = true; DeleteSelected(); }
         };
-        Disposed += (s, e) => { dateMenu.Dispose(); completedFont.Dispose(); rowSize.Dispose(); };
+        Disposed += (s, e) =>
+        {
+            dateMenu.Dispose();
+            if (ownedFont != null) ownedFont.Dispose();
+            completedFont.Dispose();
+            rowSize.Dispose();
+        };
+        ApplyFontStep(0);
         RestoreLayout();
         LoadEntries();
+    }
+
+    protected override void ReadPanelSettings(XElement settings)
+    {
+        int step = (int?)settings.Attribute("fontStep") ?? 0;
+        if (step < 0 || step >= FontSteps.Length) step = 0;
+        ApplyFontStep(step);
+    }
+
+    protected override void WritePanelSettings(XElement settings)
+    {
+        settings.SetAttributeValue("fontStep", fontStep);
+    }
+
+    internal void SetFontStep(int step)
+    {
+        if (step < 0 || step >= FontSteps.Length || step == fontStep) return;
+        ApplyFontStep(step);
+        Save();
+    }
+
+    void ApplyFontStep(int step)
+    {
+        fontStep = step;
+        Font use = step == 0 ? PanelTypography.Body : PanelTypography.Sized(FontSteps[step]);
+        Font previousOwned = ownedFont;
+        Font previousDone = completedFont;
+        ownedFont = step == 0 ? null : use;
+        completedFont = new Font(use, FontStyle.Strikeout);
+        list.Font = input.Font = empty.Font = status.Font = edit.Font = remove.Font = submit.Font = dateButton.Font = use;
+        if (dateButton.ContextMenuStrip != null) dateButton.ContextMenuStrip.Font = use;
+        list.HeadingFont = use;
+        int buttonHeight = Math.Max(32, use.Height + 10);
+        composer.Height = buttonHeight + 20;
+        footer.Height = buttonHeight + 7;
+        int buttonWidth = Math.Max(52, TextRenderer.MeasureText("保存", use).Width + 12);
+        edit.Width = remove.Width = buttonWidth;
+        var rows = new ImageList { ColorDepth = ColorDepth.Depth32Bit, ImageSize = new Size(1, Math.Max(30, use.Height + 12)) };
+        list.SmallImageList = rows;
+        ImageList previousRows = rowSize;
+        rowSize = rows;
+        if (previousRows != null) previousRows.Dispose();
+        list.SetHeadingPadding(Math.Max(2, (use.Height - 14) / 2));
+        foreach (ListViewItem row in list.Items) StyleRow(row, row.Checked);
+        if (input.Parent != null)
+            input.SetBounds(0, Math.Max(0, (input.Parent.Height - input.PreferredHeight) / 2),
+                Math.Max(1, input.Parent.Width), input.PreferredHeight);
+        FitDateButton();
+        UpdateActions();
+        if (previousOwned != null && previousOwned != use) previousOwned.Dispose();
+        if (previousDone != null) previousDone.Dispose();
+        list.Invalidate();
+        input.Invalidate();
     }
 
     static GlassButton ActionButton(string name, string text, int width, GlassButtonStyle style = GlassButtonStyle.Text)
@@ -223,7 +303,7 @@ sealed class TodoPanel : DesktopPanel
     void FitDateButton()
     {
         dateButton.CompactCalendar = ContentArea.ClientSize.Width < 350;
-        int textWidth = TextRenderer.MeasureText(dateButton.Text, Font, Size.Empty, TextFormatFlags.NoPadding).Width;
+        int textWidth = TextRenderer.MeasureText(dateButton.Text, dateButton.Font, Size.Empty, TextFormatFlags.NoPadding).Width;
         dateButton.Width = dateButton.CompactCalendar ? (selectedDue.HasValue ? textWidth + 14 : 32) : textWidth + 36;
     }
 
@@ -297,7 +377,7 @@ sealed class TodoPanel : DesktopPanel
 
     void StyleRow(ListViewItem row, bool done)
     {
-        row.Font = done ? completedFont : Font;
+        row.Font = done ? completedFont : list.Font;
         row.ForeColor = PickTextColor(done ? Color.FromArgb(174, 181, 195) : TextColor);
     }
 
@@ -325,7 +405,7 @@ sealed class TodoPanel : DesktopPanel
         if (submit.Text != action)
         {
             submit.Text = action;
-            submit.Width = editing == null ? Math.Max(32, Font.Height + 10) : edit.Width;
+            submit.Width = editing == null ? Math.Max(32, submit.Font.Height + 10) : edit.Width;
             submit.AccessibleName = editing == null ? "添加待办" : "保存待办";
             Hints.SetToolTip(submit, submit.AccessibleName);
         }
@@ -469,6 +549,38 @@ sealed class TodoPanel : DesktopPanel
 sealed class DueListView : IconListView
 {
     internal Color DateTextColor { get; set; }
+    internal Font HeadingFont { get; set; }
+    int headingPadding;
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    struct GroupMetrics
+    {
+        public int Size, Mask, Left, Top, Right, Bottom;
+        public uint LeftColor, TopColor, RightColor, BottomColor, HeaderColor, FooterColor;
+    }
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    static extern IntPtr SetGroupMetrics(IntPtr window, int message, IntPtr wParam, ref GroupMetrics metrics);
+
+    internal void SetHeadingPadding(int padding)
+    {
+        headingPadding = Math.Max(0, padding);
+        if (IsHandleCreated) ApplyHeadingPadding();
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        ApplyHeadingPadding();
+    }
+
+    void ApplyHeadingPadding()
+    {
+        if (headingPadding <= 0 || !IsHandleCreated) return;
+        var metrics = new GroupMetrics { Size = Marshal.SizeOf(typeof(GroupMetrics)), Mask = 1,
+            Top = headingPadding, Bottom = headingPadding };
+        SetGroupMetrics(Handle, 0x109B, IntPtr.Zero, ref metrics); // LVM_SETGROUPMETRICS
+    }
     [StructLayout(LayoutKind.Sequential)]
     struct Notification { public IntPtr Window, Id; public int Code; }
     [StructLayout(LayoutKind.Sequential)]
@@ -555,7 +667,7 @@ sealed class DueListView : IconListView
                     DateTextColor.IsEmpty ? Color.FromArgb(194, 207, 218) : DateTextColor))
                 using (var line = new Pen(Color.FromArgb(60, 200, 215, 222)))
                 {
-                    var font = PanelTypography.Caption;
+                    var font = HeadingFont ?? PanelTypography.Caption;
                     float right = band.Width - 3;
                     if (dated)
                     {

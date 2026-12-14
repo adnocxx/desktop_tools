@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
@@ -97,6 +98,8 @@ static class Program
     {
         using (var icon = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("AppIcon.ico"))
             if (icon == null) return 28;
+        if (!CheckSnap()) return 29;
+        if (!CheckGlyph()) return 33;
         string root = Path.Combine(Path.GetTempPath(), "DesktopGroups-" + Guid.NewGuid().ToString("N"));
         string desktop = Directory.CreateDirectory(Path.Combine(root, "desktop")).FullName;
         string first = Directory.CreateDirectory(Path.Combine(root, "first")).FullName;
@@ -137,6 +140,21 @@ static class Program
                     var shortItem = files.Items["A"];
                     files.SelectFromPointer(shortItem);
                     if (shortItem.Bounds.Size != folded || longItem.Bounds.Size != folded) return 23;
+                    string movedName = files.Items[0].Name;
+                    string movedPath = (string)files.Items[0].Tag;
+                    int iconCount = files.Items.Count;
+                    if (iconCount < 2) return 30;
+                    panels[0].ReorderIcons(new[] { movedPath }, iconCount);
+                    if (files.Items[iconCount - 1].Name != movedName || files.Items[0].Name == movedName) return 30;
+                    int slot = files.IconCellSize.Width;
+                    if (slot < 1 || files.IconInsertIndex(new Point(slot / 4, 2)) != 0
+                        || files.IconInsertIndex(new Point(slot * 3 / 4, 2)) != 1) return 30;
+                    using (var ordered = new GroupPanel(app, panels[0].Folder))
+                    {
+                        ordered.Show();
+                        var orderedIcons = (IconListView)ordered.Controls.Find("GroupIcons", true).Single();
+                        if (orderedIcons.Items.Count != iconCount || orderedIcons.Items[iconCount - 1].Name != movedName) return 30;
+                    }
                     var button = (Button)panels[0].Controls.Find("PanelToggle", true).Single();
                     int height = panels[0].Height;
                     button.PerformClick();
@@ -174,6 +192,25 @@ static class Program
                         resizedToggle.PerformClick();
                         if (resized.Size != snapped) return 14;
                     }
+                    var sizeMenu = (ToolStripMenuItem)panels[0].Controls.Find("PanelOptions", true).Single().ContextMenuStrip.Items["IconSize"];
+                    if (!sizeMenu.Enabled || sizeMenu.DropDownItems.Count != 4) return 31;
+                    int beforeColumns = (int)XElement.Load(Path.Combine(panels[1].Folder, "panel.xml")).Attribute("columns");
+                    app.SetIconSize(96);
+                    int wideSlot = GroupPanel.IconSlotWidth(96);
+                    var sized = (IconListView)panels[1].Controls.Find("GroupIcons", true).Single();
+                    var otherIcons = (IconListView)panels[0].Controls.Find("GroupIcons", true).Single();
+                    XElement sizedSettings = XElement.Load(Path.Combine(panels[1].Folder, "panel.xml"));
+                    int sizedColumns = (int)sizedSettings.Attribute("columns");
+                    var sharedAppearance = XElement.Load(Path.Combine(Path.GetDirectoryName(panels[1].Folder), "appearance.xml"));
+                    if (sized.IconCellSize.Width != wideSlot || otherIcons.IconCellSize.Width != wideSlot
+                        || panels[1].Width != sizedColumns * wideSlot || sizedColumns != beforeColumns
+                        || (int?)sharedAppearance.Attribute("iconSize") != 96) return 31;
+                    using (var sizedAgain = new GroupPanel(app, panels[1].Folder))
+                    {
+                        sizedAgain.Show();
+                        var sizedGrid = (IconListView)sizedAgain.Controls.Find("GroupIcons", true).Single();
+                        if (sizedGrid.IconCellSize.Width != wideSlot || sizedAgain.Width != sizedColumns * wideSlot) return 31;
+                    }
                     if (!CheckTodoEdits(app)) return 17;
                     if (!CheckPanelOptions(app, panels[0], panels[1])) return 21;
                 }
@@ -200,6 +237,7 @@ static class Program
                     if (opacity.Value != (opacity.Enabled ? 41 : 60) ||
                         Application.OpenForms.OfType<GroupPanel>().Any(p => PanelOpacity(p).Value != opacity.Value)) return 26;
                     if (Application.OpenForms.OfType<DesktopPanel>().Any(p => GlassOption(p).Checked)) return 27;
+                    if (Math.Abs(list.Font.SizeInPoints - 13f) > 0.2f) return 32;
                     if (todo.Location != new Point(32, 48) || list.Items.Count != 3
                         || !list.Items[0].Checked || list.Items[0].Text != "复核数据 & 图表") return 19;
                     if (list.Groups.Count != 3 || list.Items[2].Group != list.Groups[0]
@@ -249,9 +287,73 @@ static class Program
         list.Items[1].Selected = true;
         remove.PerformClick();
         if (list.Items.Count != 1 || list.Items[0].Text != "复核数据 & 图表") return false;
+        todo.SetFontStep(2);
+        if (Math.Abs(list.Font.SizeInPoints - 13f) > 0.2f || !list.Items[0].Font.Strikeout) return false;
         todo.Location = new Point(32, 48);
         todo.Close();
         return !todo.Visible && !todo.IsDisposed;
+    }
+
+    static bool CheckSnap()
+    {
+        var other = new[] { new Rectangle(40, 100, 180, 140) };
+        // Beside the other window, not flush against it: its right edge is 220, so the gap sits at 228.
+        if (DesktopPanel.SnapEdges(new Rectangle(210, 108, 180, 140), other, 12, 8) != new Point(210, 100)) return false;
+        if (DesktopPanel.SnapEdges(new Rectangle(400, 400, 180, 140), other, 12, 8) != new Point(400, 400)) return false;
+        Point beside = DesktopPanel.SnapEdges(new Rectangle(224, 100, 180, 140), other, 12, 8);
+        if (beside.X != 228 || beside.Y != 100) return false;
+        Point aligned = DesktopPanel.SnapEdges(new Rectangle(48, 108, 180, 140), other, 12, 8);
+        if (aligned.X != 40 || aligned.Y != 100) return false;
+        // The nearest window on the right owns the top. A window further right does not.
+        var row = new[] {
+            new Rectangle(40, 11, 180, 140),
+            new Rectangle(416, 9, 180, 140),
+            new Rectangle(604, 7, 180, 140) };
+        Point tops = DesktopPanel.SnapEdges(new Rectangle(228, 11, 180, 140), row, 12, 8);
+        if (tops.X != 228 || tops.Y != 9) return false;
+        var column = new[] {
+            new Rectangle(400, 900, 180, 140),
+            new Rectangle(400, 100, 180, 140) };
+        Point upper = DesktopPanel.SnapEdges(new Rectangle(212, 108, 180, 140), column, 12, 8);
+        if (upper.X != 212 || upper.Y != 100) return false;
+        Point lower = DesktopPanel.SnapEdges(new Rectangle(212, 880, 180, 140), column, 12, 8);
+        if (lower.Y != 900) return false;
+
+        var neighbor = new[] { new Rectangle(400, 100, 180, 140) };
+        Rectangle resized = DesktopPanel.SnapResize(new Rectangle(40, 100, 350, 130), neighbor, 12, 8);
+        if (resized.X != 40 || resized.Y != 100 || resized.Right != 392 || resized.Bottom != 240) return false;
+        Rectangle alignedEdge = DesktopPanel.SnapResize(new Rectangle(40, 100, 530, 120), neighbor, 12, 8);
+        if (alignedEdge.Right != 580 || alignedEdge.Top != 100) return false;
+        Rectangle far = DesktopPanel.SnapResize(new Rectangle(40, 100, 200, 120), neighbor, 12, 8);
+        return far.Width == 200 && far.Height == 120;
+    }
+
+    static bool CheckGlyph()
+    {
+        using (var raw = new Bitmap(48, 48, PixelFormat.Format32bppArgb))
+        {
+            using (var canvas = Graphics.FromImage(raw))
+            {
+                canvas.Clear(Color.Transparent);
+                canvas.FillRectangle(Brushes.White, 16, 16, 16, 16);
+            }
+            using (Bitmap fitted = GroupPanel.FitGlyph(raw, 48))
+            {
+                Rectangle box = GroupPanel.ContentBounds(fitted);
+                if (fitted.Width != 48 || box.Width < 40 || box.Height < 40) return false;
+            }
+        }
+        using (var full = new Bitmap(32, 32, PixelFormat.Format32bppArgb))
+        {
+            using (var canvas = Graphics.FromImage(full))
+                canvas.Clear(Color.DodgerBlue);
+            using (Bitmap fitted = GroupPanel.FitGlyph(full, 32))
+            {
+                Rectangle box = GroupPanel.ContentBounds(fitted);
+                if (box.Width < 28 || box.Height < 28) return false;
+            }
+        }
+        return true;
     }
 
     static TrackBar PanelOpacity(DesktopPanel panel)
@@ -539,6 +641,7 @@ sealed class DesktopGroups : ApplicationContext
     bool appearancePending;
     internal int BackgroundOpacity { get; private set; }
     internal bool LiquidGlass { get; private set; }
+    internal int IconSize { get; private set; }
     internal Color FontColor { get; private set; }
     internal event Action BackgroundOpacityChanged;
     internal event Action LiquidGlassChanged;
@@ -706,6 +809,7 @@ sealed class DesktopGroups : ApplicationContext
     void LoadAppearance(string[] folders)
     {
         LiquidGlass = true;
+        IconSize = 48;
         var saved = ReadAppearanceSource(Path.Combine(root, "appearance.xml"));
         string fontColor = saved == null ? null : (string)saved.Attribute("fontColor");
         int rgb;
@@ -725,7 +829,10 @@ sealed class DesktopGroups : ApplicationContext
                 glassFromFile = true;
             }
         }
-        if (opacityFromFile && glassFromFile) return;
+        int icon = 0;
+        bool iconFromFile = saved != null && Int32.TryParse((string)saved.Attribute("iconSize"), out icon) && IsIconSize(icon);
+        if (iconFromFile) IconSize = icon;
+        if (opacityFromFile && glassFromFile && iconFromFile) return;
 
         // Upgrade once. A saved slider value takes precedence over the older on/off setting.
         // The newest panel that recorded a glass choice supplies the shared blur switch.
@@ -735,6 +842,7 @@ sealed class DesktopGroups : ApplicationContext
         int? migrated = null;
         bool opacitySettled = opacityFromFile;
         bool glassSettled = glassFromFile;
+        bool iconSettled = iconFromFile;
         foreach (string path in paths)
         {
             var panel = ReadAppearanceSource(path);
@@ -761,7 +869,16 @@ sealed class DesktopGroups : ApplicationContext
                     glassSettled = true;
                 }
             }
-            if (opacitySettled && glassSettled) break;
+            if (!iconSettled)
+            {
+                int panelIcon;
+                if (Int32.TryParse((string)panel.Attribute("iconSize"), out panelIcon) && IsIconSize(panelIcon))
+                {
+                    IconSize = panelIcon;
+                    iconSettled = true;
+                }
+            }
+            if (opacitySettled && glassSettled && iconSettled) break;
         }
         if (!opacityFromFile) BackgroundOpacity = migrated ?? 60;
         appearancePending = true;
@@ -784,6 +901,20 @@ sealed class DesktopGroups : ApplicationContext
         if (LiquidGlassChanged != null) LiquidGlassChanged();
     }
 
+    internal static bool IsIconSize(int size)
+    {
+        return size == 32 || size == 48 || size == 64 || size == 96;
+    }
+
+    internal void SetIconSize(int size)
+    {
+        if (!IsIconSize(size) || IconSize == size) return;
+        IconSize = size;
+        appearancePending = true;
+        foreach (var group in groups.ToArray()) group.UseIconSize(size);
+        SaveAppearance();
+    }
+
     internal void SetFontColor(Color color)
     {
         if (FontColor.Equals(color)) return;
@@ -800,6 +931,7 @@ sealed class DesktopGroups : ApplicationContext
         {
             DesktopPanel.WriteXml(Path.Combine(root, "appearance.xml"), new XElement("appearance",
                 new XAttribute("opacity", BackgroundOpacity), new XAttribute("glass", LiquidGlass),
+                new XAttribute("iconSize", IconSize),
                 FontColor.IsEmpty ? null : new XAttribute("fontColor",
                     (FontColor.ToArgb() & 0xffffff).ToString("X6", CultureInfo.InvariantCulture))));
             appearancePending = false;
@@ -959,6 +1091,7 @@ sealed class DesktopGroups : ApplicationContext
         {
             Directory.Delete(group.ItemsPath);
             File.Delete(Path.Combine(group.Folder, "panel.xml"));
+            File.Delete(Path.Combine(group.Folder, "order.xml"));
             Directory.Delete(group.Folder);
             groups.Remove(group);
             group.Dispose();
@@ -1015,7 +1148,8 @@ class IconListView : ListView
     const int ScrollMessage = 0x1014; // LVM_SCROLL
     internal bool GlassBackground { get; set; }
     int wheelDelta;
-    Size iconWorkArea;
+    int insertionIndex = -1;
+    Size iconWorkArea, iconSlot, appliedSlot;
 
     [StructLayout(LayoutKind.Sequential)]
     struct NativeRect { public int Left, Top, Right, Bottom; }
@@ -1113,9 +1247,54 @@ class IconListView : ListView
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        appliedSlot = Size.Empty;
+        ApplyIconSlot();
         iconWorkArea = Size.Empty;
         FitFileCaptions();
         UpdateIconWorkArea();
+    }
+
+    internal void SetIconSlot(Size slot)
+    {
+        iconSlot = slot;
+        if (IsHandleCreated) ApplyIconSlot();
+    }
+
+    void ApplyIconSlot()
+    {
+        if (iconSlot.Width < 1 || iconSlot == appliedSlot) return;
+        long packed = ((long)iconSlot.Height << 16) | (uint)(iconSlot.Width & 0xFFFF);
+        SendMessage(Handle, 0x1035, IntPtr.Zero, new IntPtr(packed)); // LVM_SETICONSPACING
+        appliedSlot = iconSlot;
+        iconWorkArea = Size.Empty;
+    }
+
+    internal int InsertionIndex
+    {
+        get { return insertionIndex; }
+        set
+        {
+            if (insertionIndex == value) return;
+            insertionIndex = value;
+            if (IsHandleCreated) Invalidate();
+        }
+    }
+
+    internal int IconInsertIndex(Point client)
+    {
+        if (Items.Count == 0) return 0;
+        Size cell = IconCellSize;
+        if (cell.Width < 1 || cell.Height < 1) return Items.Count;
+        int columns = Math.Max(1, Math.Max(1, ClientSize.Width) / cell.Width);
+        int origin = GetItemRect(0).Top;
+        int col = client.X <= 0 ? 0 : client.X / cell.Width;
+        if (col >= columns) col = columns - 1;
+        int row = client.Y <= origin ? 0 : (client.Y - origin) / cell.Height;
+        if (row < 0) row = 0;
+        int index = row * columns + col;
+        if (client.X - col * cell.Width > cell.Width / 2) index++;
+        if (index < 0) return 0;
+        return index > Items.Count ? Items.Count : index;
     }
 
     protected override void OnSizeChanged(EventArgs e)
@@ -1215,6 +1394,13 @@ class IconListView : ListView
                 g.DrawString(item.Text, item.Font, shadow, beneath, format);
                 g.DrawString(item.Text, item.Font, ink, text, format);
             }
+            if (!tile || insertionIndex < 0) return;
+            bool leading = insertionIndex == item.Index;
+            bool trailing = insertionIndex == Items.Count && item.Index == Items.Count - 1 && !leading;
+            if (!leading && !trailing) return;
+            float x = leading ? 1f : Math.Max(1f, row.Width - 4f);
+            using (var mark = new SolidBrush(Color.FromArgb(232, 214, 236, 228)))
+                g.FillRectangle(mark, x, 3f, 3f, Math.Max(4f, row.Height - 6f));
         });
     }
 
@@ -1277,7 +1463,8 @@ sealed class GroupPanel : DesktopPanel
     readonly DesktopGroups app;
     readonly IconListView list;
     readonly Label empty;
-    readonly ImageList icons = new ImageList { ImageSize = new Size(48, 48), ColorDepth = ColorDepth.Depth32Bit };
+    ImageList icons = new ImageList { ImageSize = new Size(48, 48), ColorDepth = ColorDepth.Depth32Bit };
+    int iconSize = 48;
 
     public string Folder { get; private set; }
     public string ItemsPath { get; private set; }
@@ -1322,9 +1509,16 @@ sealed class GroupPanel : DesktopPanel
             if (paths.Length > 0)
                 list.DoDragDrop(new DataObject(DataFormats.FileDrop, paths), DragDropEffects.Move);
         };
+        list.QueryContinueDrag += (s, e) =>
+        {
+            if (e.Action != DragAction.Continue) list.InsertionIndex = -1;
+        };
         EnableFileDrop(this);
         Disposed += (s, e) => { icons.Dispose(); itemMenu.Dispose(); };
+        ApplyIconMetrics(app.IconSize);
         RestoreLayout(list);
+        AddIconSizeMenu();
+        Hints.SetToolTip(list, "拖动图标可调整顺序");
         UpdateEmptyText();
         RefreshItems();
     }
@@ -1342,13 +1536,155 @@ sealed class GroupPanel : DesktopPanel
     {
         target.AllowDrop = true;
         target.DragEnter += (s, e) =>
-            e.Effect = !Locked && e.Data.GetDataPresent(DataFormats.FileDrop) && (e.AllowedEffect & DragDropEffects.Move) != 0 ? DragDropEffects.Move : DragDropEffects.None;
+        {
+            bool accept = AcceptsFiles(e.Data, e.AllowedEffect);
+            e.Effect = accept ? DragDropEffects.Move : DragDropEffects.None;
+            if (target == list && !accept) list.InsertionIndex = -1;
+        };
+        target.DragOver += (s, e) =>
+        {
+            if (target != list) return;
+            bool accept = AcceptsFiles(e.Data, e.AllowedEffect);
+            e.Effect = accept ? DragDropEffects.Move : DragDropEffects.None;
+            list.InsertionIndex = accept ? list.IconInsertIndex(list.PointToClient(new Point(e.X, e.Y))) : -1;
+        };
+        target.DragLeave += (s, e) => { if (target == list) list.InsertionIndex = -1; };
         target.DragDrop += (s, e) =>
         {
             var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
-            if (!Locked && paths != null) app.Transfer(paths, ItemsPath);
+            if (!AcceptsFiles(e.Data, e.AllowedEffect) || paths == null) return;
+            if (target == list)
+            {
+                int index = list.IconInsertIndex(list.PointToClient(new Point(e.X, e.Y)));
+                list.InsertionIndex = -1;
+                DropOnIcons(paths, index);
+            }
+            else app.Transfer(paths, ItemsPath);
         };
         foreach (Control child in target.Controls) EnableFileDrop(child);
+    }
+
+    bool AcceptsFiles(IDataObject data, DragDropEffects allowed)
+    {
+        return !Locked && data != null && data.GetDataPresent(DataFormats.FileDrop) && (allowed & DragDropEffects.Move) != 0;
+    }
+
+    void DropOnIcons(string[] paths, int index)
+    {
+        if (PathsAreLocal(paths))
+        {
+            ReorderIcons(paths, index);
+            return;
+        }
+        var before = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (string entry in Directory.GetFileSystemEntries(ItemsPath)) before.Add(entry);
+        }
+        catch (IOException) { app.Transfer(paths, ItemsPath); return; }
+        catch (UnauthorizedAccessException) { app.Transfer(paths, ItemsPath); return; }
+        app.Transfer(paths, ItemsPath);
+        var added = new List<string>();
+        foreach (ListViewItem item in list.Items)
+        {
+            string path = (string)item.Tag;
+            if (!before.Contains(path)) added.Add(path);
+        }
+        if (added.Count > 0) ReorderIcons(added.ToArray(), index);
+    }
+
+    bool PathsAreLocal(string[] paths)
+    {
+        foreach (string path in paths)
+        {
+            try
+            {
+                if (!String.Equals(Path.GetDirectoryName(Path.GetFullPath(path)), ItemsPath, StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            catch (ArgumentException) { return false; }
+            catch (NotSupportedException) { return false; }
+            catch (PathTooLongException) { return false; }
+        }
+        return paths.Length > 0;
+    }
+
+    internal void ReorderIcons(string[] paths, int index)
+    {
+        if (Locked || paths == null || paths.Length == 0 || list.Items.Count == 0) return;
+        var moving = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in paths)
+        {
+            try { moving.Add(Path.GetFullPath(path)); }
+            catch (ArgumentException) { }
+            catch (NotSupportedException) { }
+            catch (PathTooLongException) { }
+        }
+        var items = list.Items.Cast<ListViewItem>().ToList();
+        var block = new List<ListViewItem>();
+        foreach (ListViewItem item in items)
+            if (moving.Contains(ItemPath(item))) block.Add(item);
+        if (block.Count == 0) return;
+        if (index < 0) index = 0;
+        if (index > items.Count) index = items.Count;
+        int removedBefore = 0;
+        for (int i = 0; i < index; i++)
+            if (moving.Contains(ItemPath(items[i]))) removedBefore++;
+        var rest = new List<ListViewItem>();
+        foreach (ListViewItem item in items)
+            if (!moving.Contains(ItemPath(item))) rest.Add(item);
+        int at = index - removedBefore;
+        if (at < 0) at = 0;
+        if (at > rest.Count) at = rest.Count;
+        rest.InsertRange(at, block);
+        bool same = rest.Count == items.Count;
+        for (int i = 0; same && i < items.Count; i++)
+            if (!String.Equals(ItemPath(rest[i]), ItemPath(items[i]), StringComparison.OrdinalIgnoreCase)) same = false;
+        if (same) return;
+        list.BeginUpdate();
+        try
+        {
+            list.Items.Clear();
+            foreach (ListViewItem item in rest) list.Items.Add(item);
+            foreach (ListViewItem item in block) item.Selected = true;
+            block[0].Focused = true;
+        }
+        finally { list.EndUpdate(); }
+        list.FitFileCaptions();
+        list.UpdateIconWorkArea();
+        SaveOrder();
+    }
+
+    static string ItemPath(ListViewItem item)
+    {
+        return Path.GetFullPath((string)item.Tag);
+    }
+
+    List<string> LoadOrder()
+    {
+        var names = new List<string>();
+        try
+        {
+            foreach (XElement item in XElement.Load(Path.Combine(Folder, "order.xml")).Elements("item"))
+            {
+                string name = (string)item.Attribute("name");
+                if (!String.IsNullOrEmpty(name)) names.Add(name);
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (System.Xml.XmlException) { }
+        return names;
+    }
+
+    void SaveOrder()
+    {
+        var document = new XElement("order");
+        foreach (ListViewItem item in list.Items)
+            document.Add(new XElement("item", new XAttribute("name", Path.GetFileName(ItemPath(item)))));
+        try { DesktopPanel.WriteXml(Path.Combine(Folder, "order.xml"), document); }
+        catch (IOException ex) { MessageBox.Show(this, ex.Message, "无法保存图标顺序"); }
+        catch (UnauthorizedAccessException ex) { MessageBox.Show(this, ex.Message, "无法保存图标顺序"); }
     }
 
     void OpenSelected()
@@ -1375,9 +1711,17 @@ sealed class GroupPanel : DesktopPanel
             icons.Images.Clear();
             // Create the native list up front so Add copies the pixels before each bitmap is disposed.
             if (icons.Handle == IntPtr.Zero) throw new InvalidOperationException("无法创建图标列表。");
-            foreach (string path in entries.OrderBy(p => Path.GetFileName(p), StringComparer.CurrentCultureIgnoreCase))
+            var rank = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var order = LoadOrder();
+            for (int i = 0; i < order.Count; i++)
+                if (!rank.ContainsKey(order[i])) rank[order[i]] = i;
+            foreach (string path in entries.OrderBy(entry =>
             {
-                using (Bitmap bitmap = ReadIcon(path)) icons.Images.Add(bitmap);
+                int placed;
+                return rank.TryGetValue(Path.GetFileName(entry), out placed) ? placed : int.MaxValue;
+            }).ThenBy(entry => Path.GetFileName(entry), StringComparer.CurrentCultureIgnoreCase))
+            {
+                using (Bitmap bitmap = ReadIcon(path, iconSize)) icons.Images.Add(bitmap);
                 string name = Path.GetFileName(path);
                 if (String.Equals(Path.GetExtension(name), ".lnk", StringComparison.OrdinalIgnoreCase) && !Directory.Exists(path))
                     name = Path.GetFileNameWithoutExtension(name);
@@ -1391,13 +1735,155 @@ sealed class GroupPanel : DesktopPanel
         list.UpdateIconWorkArea();
     }
 
-    static Bitmap ReadIcon(string path)
+    protected override void ReadPanelSettings(XElement settings)
     {
-        try { using (Icon icon = ShellIcon(path)) return icon.ToBitmap(); }
+        ApplyIconMetrics(app.IconSize);
+        // Keep the saved pixel width when the icon slot changes, instead of stretching the window.
+        FitStoredWidthToCell(IconSlotWidth(app.IconSize));
+    }
+
+    internal static int IconSlotWidth(int size)
+    {
+        // The column is wider than the glyph, so icons and their captions do not sit against each other.
+        return size + Math.Max(52, size / 2);
+    }
+
+    void AddIconSizeMenu()
+    {
+        var sizes = new ToolStripMenuItem("图标大小") { Name = "IconSize" };
+        int[] presets = { 32, 48, 64, 96 };
+        string[] labels = { "小 32", "中 48", "大 64", "超大 96" };
+        for (int i = 0; i < presets.Length; i++)
+        {
+            int size = presets[i];
+            var choice = new ToolStripMenuItem(labels[i]) { Tag = size,
+                ForeColor = SystemColors.MenuText, BackColor = SystemColors.Menu };
+            choice.Click += (s, e) => app.SetIconSize(size);
+            sizes.DropDownItems.Add(choice);
+        }
+        sizes.DropDown.BackColor = SystemColors.Menu;
+        sizes.DropDown.ForeColor = SystemColors.MenuText;
+        sizes.DropDownOpening += (s, e) =>
+        {
+            Rectangle screen = Screen.FromPoint(Cursor.Position).WorkingArea;
+            Point origin = sizes.Owner == null ? Cursor.Position
+                : sizes.Owner.PointToScreen(new Point(sizes.Bounds.Right, sizes.Bounds.Top));
+            sizes.DropDownDirection = origin.X + 180 > screen.Right
+                ? ToolStripDropDownDirection.Left : ToolStripDropDownDirection.Right;
+            foreach (ToolStripMenuItem choice in sizes.DropDownItems)
+                choice.Checked = (int)choice.Tag == app.IconSize;
+        };
+        sizes.MouseHover += (s, e) => { if (!sizes.DropDown.Visible) sizes.ShowDropDown(); };
+        PanelMenu.Items.Insert(1, sizes);
+    }
+
+    internal void UseIconSize(int size)
+    {
+        if (!DesktopGroups.IsIconSize(size) || size == iconSize) return;
+        ApplyIconMetrics(size);
+        RefreshItems();
+        ApplyIconColumnWidth();
+        KeepOnScreen();
+        Save();
+    }
+
+    void ApplyIconMetrics(int size)
+    {
+        iconSize = size;
+        var pixels = new Size(size, size);
+        if (icons.ImageSize != pixels)
+        {
+            list.LargeImageList = null;
+            var next = new ImageList { ColorDepth = ColorDepth.Depth32Bit, ImageSize = pixels };
+            ImageList previous = icons;
+            icons = next;
+            list.LargeImageList = icons;
+            previous.Dispose();
+        }
+        int line = Math.Max(1, TextRenderer.MeasureText("Ag", Font).Height);
+        list.SetIconSlot(new Size(IconSlotWidth(size), size + line * 2 + 28));
+    }
+
+    static Bitmap ReadIcon(string path, int size)
+    {
+        try
+        {
+            using (Icon icon = ShellIcon(path, size)) return FrameIcon(icon, size);
+        }
         catch (ArgumentException ex) { Program.LogFailure(ex); }
         catch (ExternalException ex) { Program.LogFailure(ex); }
         catch (IOException ex) { Program.LogFailure(ex); }
-        return SystemIcons.Application.ToBitmap();
+        using (Icon fallback = (Icon)SystemIcons.Application.Clone()) return FrameIcon(fallback, size);
+    }
+
+    static Bitmap FrameIcon(Icon icon, int size)
+    {
+        using (Bitmap raw = icon.ToBitmap())
+            return FitGlyph(raw, size);
+    }
+
+    // Shell lists often hand back a small glyph centered in a large transparent canvas.
+    // Crop to the painted pixels and scale those, so every icon fills the same square.
+    internal static Bitmap FitGlyph(Bitmap raw, int size)
+    {
+        Rectangle content = ContentBounds(raw);
+        bool sparse = content.Width >= 4 && content.Height >= 4
+            && (content.Width * 100 < raw.Width * 88 || content.Height * 100 < raw.Height * 88);
+        Rectangle source = sparse ? content : new Rectangle(0, 0, raw.Width, raw.Height);
+        var frame = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+        using (var canvas = Graphics.FromImage(frame))
+        {
+            canvas.Clear(Color.Transparent);
+            int drawWidth = size;
+            int drawHeight = size;
+            if (source.Width > 0 && source.Height > 0)
+            {
+                double scale = Math.Min((double)size / source.Width, (double)size / source.Height);
+                drawWidth = Math.Max(1, (int)Math.Round(source.Width * scale));
+                drawHeight = Math.Max(1, (int)Math.Round(source.Height * scale));
+            }
+            bool scaling = drawWidth != source.Width || drawHeight != source.Height;
+            canvas.InterpolationMode = scaling ? InterpolationMode.HighQualityBicubic : InterpolationMode.NearestNeighbor;
+            canvas.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            canvas.DrawImage(raw, new Rectangle((size - drawWidth) / 2, (size - drawHeight) / 2, drawWidth, drawHeight),
+                source, GraphicsUnit.Pixel);
+        }
+        return frame;
+    }
+
+    internal static Rectangle ContentBounds(Bitmap raw)
+    {
+        int width = raw.Width, height = raw.Height;
+        if (width < 1 || height < 1) return Rectangle.Empty;
+        BitmapData data = raw.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            int stride = data.Stride;
+            int topOffset = 0;
+            if (stride < 0)
+            {
+                topOffset = stride * (height - 1);
+                stride = -stride;
+            }
+            byte[] bytes = new byte[stride * height];
+            Marshal.Copy(IntPtr.Add(data.Scan0, topOffset), bytes, 0, bytes.Length);
+            int left = width, top = height, right = -1, bottom = -1;
+            for (int y = 0; y < height; y++)
+            {
+                int row = y * stride;
+                for (int x = 0; x < width; x++)
+                {
+                    if (bytes[row + x * 4 + 3] <= 32) continue;
+                    if (x < left) left = x;
+                    if (y < top) top = y;
+                    if (x > right) right = x;
+                    if (y > bottom) bottom = y;
+                }
+            }
+            if (right < left || bottom < top) return new Rectangle(0, 0, width, height);
+            return Rectangle.FromLTRB(left, top, right + 1, bottom + 1);
+        }
+        finally { raw.UnlockBits(data); }
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -1422,18 +1908,18 @@ sealed class GroupPanel : DesktopPanel
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     delegate int GetImageListIcon(IntPtr imageList, int index, uint flags, out IntPtr icon);
 
-    static Icon ShellIcon(string path)
+    static Icon ShellIcon(string path, int size)
     {
         ShellFileInfo info;
         uint infoSize = (uint)Marshal.SizeOf(typeof(ShellFileInfo));
         const uint systemIconIndex = 0x4000;
-        const int extraLarge = 2;
+        int imageListId = size <= 32 ? 0 : size <= 48 ? 2 : 4;
         const uint transparent = 1;
         if (SHGetFileInfo(path, 0, out info, infoSize, systemIconIndex) != IntPtr.Zero)
         {
             var interfaceId = new Guid("46EB5926-582E-4017-9FDF-E8998DAA0950");
             IntPtr imageList;
-            if (SHGetImageList(extraLarge, ref interfaceId, out imageList) >= 0 && imageList != IntPtr.Zero)
+            if (SHGetImageList(imageListId, ref interfaceId, out imageList) >= 0 && imageList != IntPtr.Zero)
             {
                 try
                 {
