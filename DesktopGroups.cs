@@ -1169,6 +1169,7 @@ class IconListView : ListView
     const int ScrollMessage = 0x1014; // LVM_SCROLL
     internal bool GlassBackground { get; set; }
     int wheelDelta;
+    int appliedWheel;
     int insertionIndex = -1;
     Size iconWorkArea, iconSlot, appliedSlot;
 
@@ -1438,8 +1439,46 @@ class IconListView : ListView
             bool fullClient = icons.ClientSize == icons.Size;
             icons.ClientSizeChanged += (s, e) => { if (icons.ClientSize != icons.Size) fullClient = false; };
             icons.OnMouseWheel(new HandledMouseEventArgs(MouseButtons.None, 0, 0, 0, -120));
-            return fullClient && icons.ClientSize == icons.Size
-                && (SystemInformation.MouseWheelScrollLines == 0 || icons.GetItemRect(0).Top < oldTop);
+            if (!fullClient || icons.ClientSize != icons.Size) return false;
+            if (SystemInformation.MouseWheelScrollLines != 0 && icons.GetItemRect(0).Top >= oldTop) return false;
+        }
+        // A fast flick is one large delta. It may only travel as far as the hidden icons.
+        using (var form = new Form { ClientSize = new Size(200, 120) })
+        using (var icons = new IconListView { Dock = DockStyle.Fill, View = View.LargeIcon })
+        {
+            form.Controls.Add(icons);
+            for (int i = 0; i < 60; i++) icons.Items.Add("Item " + i);
+            form.Show();
+            icons.Refresh();
+            int oldTop = icons.GetItemRect(0).Top;
+            const int notches = 500;
+            icons.OnMouseWheel(new HandledMouseEventArgs(MouseButtons.None, 0, 0, 0, -120 * notches));
+            if (SystemInformation.MouseWheelScrollLines == 0)
+            {
+                if (icons.GetItemRect(0).Top != oldTop) return false;
+            }
+            else
+            {
+                int lines = SystemInformation.MouseWheelScrollLines;
+                int requested = lines < 0 ? icons.ClientSize.Height * notches : lines * icons.Font.Height * notches;
+                if (icons.appliedWheel <= 0 || icons.appliedWheel >= requested) return false;
+                if (icons.GetItemRect(0).Top >= oldTop) return false;
+            }
+        }
+        // Icons that already fit the window stay put, including during a fast flick.
+        using (var form = new Form { ClientSize = new Size(320, 420) })
+        using (var icons = new IconListView { Dock = DockStyle.Fill, View = View.LargeIcon })
+        {
+            form.Controls.Add(icons);
+            for (int i = 0; i < 4; i++) icons.Items.Add("Item " + i);
+            form.Show();
+            icons.Refresh();
+            Rectangle first = icons.GetItemRect(0);
+            if (first.Height < 1 || first.Bottom > icons.ClientSize.Height) return false;
+            int top = first.Top;
+            icons.OnMouseWheel(new HandledMouseEventArgs(MouseButtons.None, 0, 0, 0, -120 * 40));
+            icons.OnMouseWheel(new HandledMouseEventArgs(MouseButtons.None, 0, 0, 0, 120 * 40));
+            return icons.GetItemRect(0).Top == top && icons.appliedWheel == 0;
         }
     }
 
@@ -1465,17 +1504,39 @@ class IconListView : ListView
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         // Accumulate high-resolution wheel input and move the native list by the user's wheel setting.
+        // A fast flick arrives as one large delta. Scrolling by that full distance and then clamping
+        // makes a window full of icons jump and snap back, so only move as far as hidden icons allow.
         if (e is HandledMouseEventArgs) ((HandledMouseEventArgs)e).Handled = true;
         base.OnMouseWheel(e);
         int lines = SystemInformation.MouseWheelScrollLines;
         wheelDelta += e.Delta;
         int steps = wheelDelta / 120;
         wheelDelta %= 120;
-        if (steps != 0 && lines != 0)
+        if (steps == 0 || lines == 0) return;
+        int pixels = lines < 0 ? ClientSize.Height : lines * Font.Height;
+        int dy = FittedWheelDelta(-steps * pixels);
+        appliedWheel = dy;
+        if (dy != 0) SendMessage(Handle, ScrollMessage, IntPtr.Zero, new IntPtr(dy));
+    }
+
+    int FittedWheelDelta(int dy)
+    {
+        if (dy == 0 || Items.Count == 0) return 0;
+        if (View != View.LargeIcon) return dy;
+        int above = 0, below = 0;
+        bool any = false;
+        foreach (ListViewItem item in Items)
         {
-            int pixels = lines < 0 ? ClientSize.Height : lines * Font.Height;
-            SendMessage(Handle, ScrollMessage, IntPtr.Zero, new IntPtr(-steps * pixels));
+            Rectangle bounds = item.Bounds;
+            if (bounds.Height < 1 || bounds.Width < 1) continue;
+            any = true;
+            if (bounds.Top < above) above = bounds.Top;
+            int past = bounds.Bottom - ClientSize.Height;
+            if (past > below) below = past;
         }
+        if (!any) return 0;
+        if (dy > 0) return Math.Min(dy, Math.Max(0, below));
+        return Math.Max(dy, Math.Min(0, above));
     }
 }
 
