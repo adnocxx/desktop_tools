@@ -235,7 +235,50 @@ abstract class DesktopPanel : Form
         glassOption = new ToolStripMenuItem("液态玻璃") { Name = "GlassEffect", CheckOnClick = true, Checked = app.LiquidGlass };
         opacitySetting = new OpacitySetting();
         var settingsMenu = new ToolStripMenuItem("设置") { Name = "PanelSettings" };
-        settingsMenu.DropDownItems.AddRange(new ToolStripItem[] { opacitySetting, glassOption });
+        var fontColors = new ToolStripMenuItem("全局字体颜色") { Name = "GlobalFontColor" };
+        var defaultColor = new ToolStripMenuItem("默认");
+        defaultColor.Click += (s, e) => app.SetFontColor(Color.Empty);
+        var customColor = new ToolStripMenuItem("选择颜色…");
+        customColor.Click += (s, e) =>
+        {
+            using (var picker = new ColorDialog { Color = PickTextColor(TextColor), FullOpen = true })
+                if (picker.ShowDialog(this) == DialogResult.OK) app.SetFontColor(picker.Color);
+        };
+        fontColors.DropDownItems.AddRange(new ToolStripItem[] { defaultColor, customColor });
+        fontColors.DropDownOpening += (s, e) =>
+        {
+            defaultColor.Checked = app.FontColor.IsEmpty;
+            customColor.Checked = !app.FontColor.IsEmpty;
+        };
+        var startup = new ToolStripMenuItem("开机自启") { Name = "StartWithWindows" };
+        settingsMenu.DropDownOpening += (s, e) =>
+        {
+            try
+            {
+                startup.Checked = StartupShortcut.Enabled;
+                startup.Enabled = true;
+            }
+            catch (Exception ex)
+            {
+                Program.LogFailure(ex);
+                startup.Checked = startup.Enabled = false;
+            }
+        };
+        startup.Click += (s, e) =>
+        {
+            try
+            {
+                StartupShortcut.SetEnabled(!StartupShortcut.Enabled);
+                startup.Checked = StartupShortcut.Enabled;
+            }
+            catch (Exception ex)
+            {
+                Program.LogFailure(ex);
+                MessageBox.Show(this, "无法更新开机自启设置。请检查是否能访问当前用户的启动文件夹。", "小小桌面");
+            }
+        };
+        settingsMenu.DropDownItems.AddRange(new ToolStripItem[] { opacitySetting, glassOption, fontColors,
+            new ToolStripSeparator(), startup });
         floatingOption = new ToolStripMenuItem("悬浮置顶") { Name = "FloatOnTop", CheckOnClick = true };
         PanelMenu.Items.Add(settingsMenu);
         PanelMenu.Items.Add(floatingOption);
@@ -256,6 +299,7 @@ abstract class DesktopPanel : Form
         };
         app.BackgroundOpacityChanged += ApplySharedOpacity;
         app.LiquidGlassChanged += ApplySharedGlass;
+        app.FontColorChanged += ApplyFontColor;
         opacitySetting.Slider.MouseCaptureChanged += (s, e) => { if (!opacitySetting.Slider.Capture) app.SaveAppearance(); };
         settingsMenu.DropDownClosed += (s, e) => app.SaveAppearance();
         floatingOption.Click += (s, e) =>
@@ -293,6 +337,7 @@ abstract class DesktopPanel : Form
         {
             app.BackgroundOpacityChanged -= ApplySharedOpacity;
             app.LiquidGlassChanged -= ApplySharedGlass;
+            app.FontColorChanged -= ApplyFontColor;
             if (repairTimer != null) repairTimer.Dispose();
             Hints.Dispose();
             PanelMenu.Dispose();
@@ -528,8 +573,20 @@ abstract class DesktopPanel : Form
             BindGlassControls(this);
             materialReady = true;
         }
+        ApplyFontColor();
         ApplyMaterial();
         base.OnLoad(e);
+    }
+
+    protected Color PickTextColor(Color defaultColor)
+    {
+        return organizer.FontColor.IsEmpty || SystemInformation.HighContrast ? defaultColor : organizer.FontColor;
+    }
+
+    protected virtual void ApplyFontColor()
+    {
+        header.ForeColor = PickTextColor(Color.White);
+        Invalidate(true);
     }
 
     protected override void OnHandleCreated(EventArgs e)

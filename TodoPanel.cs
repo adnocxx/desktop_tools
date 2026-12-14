@@ -24,6 +24,7 @@ sealed class TodoPanel : DesktopPanel
     sealed class TaskInput : TextBox
     {
         public bool Composing { get; private set; }
+        internal Color PlaceholderColor { get; set; }
 
         protected override bool IsInputKey(Keys keyData)
         {
@@ -46,12 +47,14 @@ sealed class TodoPanel : DesktopPanel
                     GlassMaterial.PaintLayer(canvas, ClientSize, g =>
                     {
                         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                        using (var ink = new SolidBrush(Color.FromArgb(219, 226, 234)))
+                        using (var ink = new SolidBrush(PlaceholderColor.IsEmpty
+                            ? Color.FromArgb(219, 226, 234) : PlaceholderColor))
                         using (var format = new StringFormat { LineAlignment = StringAlignment.Center })
                             g.DrawString("输入待办事项…", Font, ink, ClientRectangle, format);
                     });
                 else
-                    TextRenderer.DrawText(canvas, "输入待办事项…", Font, ClientRectangle, Color.FromArgb(191, 199, 212),
+                    TextRenderer.DrawText(canvas, "输入待办事项…", Font, ClientRectangle,
+                        PlaceholderColor.IsEmpty ? Color.FromArgb(191, 199, 212) : PlaceholderColor,
                         TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter);
             }
         }
@@ -64,7 +67,7 @@ sealed class TodoPanel : DesktopPanel
     readonly Button submit;
     readonly Button edit;
     readonly Button remove;
-    readonly ListView list;
+    readonly DueListView list;
     readonly Label empty;
     readonly Label status;
     readonly Panel footer;
@@ -295,7 +298,21 @@ sealed class TodoPanel : DesktopPanel
     void StyleRow(ListViewItem row, bool done)
     {
         row.Font = done ? completedFont : Font;
-        row.ForeColor = done ? Color.FromArgb(174, 181, 195) : TextColor;
+        row.ForeColor = PickTextColor(done ? Color.FromArgb(174, 181, 195) : TextColor);
+    }
+
+    protected override void ApplyFontColor()
+    {
+        base.ApplyFontColor();
+        input.ForeColor = list.ForeColor = PickTextColor(TextColor);
+        input.PlaceholderColor = list.DateTextColor = PickTextColor(Color.Empty);
+        status.ForeColor = PickTextColor(Color.FromArgb(203, 219, 222));
+        empty.ForeColor = PickTextColor(Color.FromArgb(199, 203, 214));
+        submit.ForeColor = dateButton.ForeColor = edit.ForeColor = PickTextColor(TextColor);
+        remove.ForeColor = PickTextColor(Color.FromArgb(241, 200, 191));
+        foreach (ListViewItem row in list.Items) StyleRow(row, row.Checked);
+        list.Invalidate();
+        input.Invalidate();
     }
 
     void UpdateActions()
@@ -451,6 +468,7 @@ sealed class TodoPanel : DesktopPanel
 // WinForms exposes groups for layout and accessibility but has no group-header paint event.
 sealed class DueListView : IconListView
 {
+    internal Color DateTextColor { get; set; }
     [StructLayout(LayoutKind.Sequential)]
     struct Notification { public IntPtr Window, Id; public int Code; }
     [StructLayout(LayoutKind.Sequential)]
@@ -531,8 +549,10 @@ sealed class DueListView : IconListView
                     LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap,
                     Trimming = StringTrimming.EllipsisCharacter })
                 using (var ink = new SolidBrush(SystemInformation.HighContrast ? ForeColor :
+                    !DateTextColor.IsEmpty ? DateTextColor :
                     dated ? Color.FromArgb(188, 226, 217) : Color.FromArgb(200, 211, 219)))
-                using (var secondary = new SolidBrush(SystemInformation.HighContrast ? ForeColor : Color.FromArgb(194, 207, 218)))
+                using (var secondary = new SolidBrush(SystemInformation.HighContrast ? ForeColor :
+                    DateTextColor.IsEmpty ? Color.FromArgb(194, 207, 218) : DateTextColor))
                 using (var line = new Pen(Color.FromArgb(60, 200, 215, 222)))
                 {
                     var font = PanelTypography.Caption;

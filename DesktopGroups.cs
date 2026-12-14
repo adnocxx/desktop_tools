@@ -6,6 +6,7 @@ using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
@@ -323,6 +324,91 @@ static class Program
     }
 }
 
+static class StartupShortcut
+{
+    const string ShortcutName = "DesktopGroups.lnk";
+    static readonly string Executable = typeof(StartupShortcut).Assembly.Location;
+
+    static string StartupFolder
+    {
+        get
+        {
+            string folder = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+            if (String.IsNullOrEmpty(folder)) throw new IOException("找不到当前用户的启动文件夹。");
+            return folder;
+        }
+    }
+
+    internal static bool Enabled
+    {
+        get
+        {
+            string folder = StartupFolder;
+            return Directory.Exists(folder) && FindShortcuts(folder).Length != 0;
+        }
+    }
+
+    internal static void SetEnabled(bool enabled)
+    {
+        string folder = StartupFolder;
+        if (!enabled && !Directory.Exists(folder)) return;
+        string[] shortcuts = FindShortcuts(folder);
+        if (!enabled)
+        {
+            foreach (string path in shortcuts) File.Delete(path);
+            return;
+        }
+        if (shortcuts.Length != 0) return;
+
+        Directory.CreateDirectory(folder);
+        string shortcutPath = Path.Combine(folder, ShortcutName);
+        if (File.Exists(shortcutPath)) throw new IOException("启动文件夹中已有同名快捷方式。");
+        UseShortcut(shortcutPath, shortcut =>
+        {
+            SetProperty(shortcut, "TargetPath", Executable);
+            SetProperty(shortcut, "WorkingDirectory", Path.GetDirectoryName(Executable));
+            SetProperty(shortcut, "Description", "登录 Windows 时启动小小桌面");
+            shortcut.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
+            return true;
+        });
+    }
+
+    static string[] FindShortcuts(string folder)
+    {
+        if (!Directory.Exists(folder)) return new string[0];
+        return Directory.GetFiles(folder, "*.lnk").Where(path => UseShortcut(path, shortcut =>
+        {
+            string target = GetProperty(shortcut, "TargetPath");
+            string arguments = GetProperty(shortcut, "Arguments").Trim();
+            return String.Equals(target, Executable, StringComparison.OrdinalIgnoreCase)
+                && (arguments.Length == 0 || arguments == "--show");
+        })).ToArray();
+    }
+
+    static bool UseShortcut(string path, Func<object, bool> action)
+    {
+        object shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
+        try
+        {
+            object shortcut = shell.GetType().InvokeMember("CreateShortcut", BindingFlags.InvokeMethod,
+                null, shell, new object[] { path });
+            try { return action(shortcut); }
+            finally { Marshal.ReleaseComObject(shortcut); }
+        }
+        finally { Marshal.ReleaseComObject(shell); }
+    }
+
+    static string GetProperty(object shortcut, string name)
+    {
+        return (string)shortcut.GetType().InvokeMember(name, BindingFlags.GetProperty, null, shortcut, null) ?? "";
+    }
+
+    static void SetProperty(object shortcut, string name, string value)
+    {
+        shortcut.GetType().InvokeMember(name, BindingFlags.SetProperty, null, shortcut, new object[] { value });
+    }
+}
+
 static class DesktopMenu
 {
     const string Prefix = @"Software\Classes\DesktopBackground\Shell\XiaoXiaoDesktop.";
@@ -453,8 +539,10 @@ sealed class DesktopGroups : ApplicationContext
     bool appearancePending;
     internal int BackgroundOpacity { get; private set; }
     internal bool LiquidGlass { get; private set; }
+    internal Color FontColor { get; private set; }
     internal event Action BackgroundOpacityChanged;
     internal event Action LiquidGlassChanged;
+    internal event Action FontColorChanged;
 
     static Icon LoadMark(Size size)
     {
@@ -619,6 +707,11 @@ sealed class DesktopGroups : ApplicationContext
     {
         LiquidGlass = true;
         var saved = ReadAppearanceSource(Path.Combine(root, "appearance.xml"));
+        string fontColor = saved == null ? null : (string)saved.Attribute("fontColor");
+        int rgb;
+        if (fontColor != null && fontColor.Length == 6 &&
+            Int32.TryParse(fontColor, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out rgb))
+            FontColor = Color.FromArgb(rgb | unchecked((int)0xff000000));
         int percent = 0;
         bool opacityFromFile = saved != null && Int32.TryParse((string)saved.Attribute("opacity"), out percent);
         if (opacityFromFile) BackgroundOpacity = Math.Max(0, Math.Min(100, percent));
@@ -691,13 +784,24 @@ sealed class DesktopGroups : ApplicationContext
         if (LiquidGlassChanged != null) LiquidGlassChanged();
     }
 
+    internal void SetFontColor(Color color)
+    {
+        if (FontColor.Equals(color)) return;
+        FontColor = color;
+        appearancePending = true;
+        if (FontColorChanged != null) FontColorChanged();
+        SaveAppearance();
+    }
+
     internal void SaveAppearance()
     {
         if (!appearancePending) return;
         try
         {
             DesktopPanel.WriteXml(Path.Combine(root, "appearance.xml"), new XElement("appearance",
-                new XAttribute("opacity", BackgroundOpacity), new XAttribute("glass", LiquidGlass)));
+                new XAttribute("opacity", BackgroundOpacity), new XAttribute("glass", LiquidGlass),
+                FontColor.IsEmpty ? null : new XAttribute("fontColor",
+                    (FontColor.ToArgb() & 0xffffff).ToString("X6", CultureInfo.InvariantCulture))));
             appearancePending = false;
         }
         catch (Exception ex)
@@ -1226,6 +1330,13 @@ sealed class GroupPanel : DesktopPanel
     }
 
     void UpdateEmptyText() { empty.Text = Locked ? "分组已锁定" : "把桌面图标拖到这里"; }
+
+    protected override void ApplyFontColor()
+    {
+        base.ApplyFontColor();
+        list.ForeColor = PickTextColor(TextColor);
+        empty.ForeColor = PickTextColor(Color.FromArgb(219, 221, 229));
+    }
 
     void EnableFileDrop(Control target)
     {
