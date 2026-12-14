@@ -170,6 +170,18 @@ static class Program
                         if (!reopened.Locked) return 10;
                     lockButton.PerformClick();
                     if (panels[0].Locked || (bool)XElement.Load(Path.Combine(panels[0].Folder, "panel.xml")).Attribute("locked")) return 11;
+                    string doomed = Path.Combine(panels[0].ItemsPath, "待删.txt");
+                    File.WriteAllText(doomed, "gone");
+                    string outside = Path.Combine(desktop, "别删.txt");
+                    File.WriteAllText(outside, "keep");
+                    panels[0].RefreshItems();
+                    var deleteItem = (ToolStripMenuItem)files.ContextMenuStrip.Items["DeleteItem"];
+                    int beforeDelete = files.Items.Count;
+                    lockButton.PerformClick();
+                    if (deleteItem.Enabled || panels[0].DeleteItems(new[] { doomed }, false) || !File.Exists(doomed)) return 34;
+                    lockButton.PerformClick();
+                    if (!deleteItem.Enabled || !panels[0].DeleteItems(new[] { doomed, outside }, false)) return 34;
+                    if (File.Exists(doomed) || !File.Exists(outside) || files.Items.Count != beforeDelete - 1) return 34;
                     string path = Path.Combine(panels[0].Folder, "panel.xml");
                     settings = XElement.Load(path);
                     settings.SetAttributeValue("width", 430);
@@ -1497,18 +1509,34 @@ sealed class GroupPanel : DesktopPanel
             BorderStyle = BorderStyle.None, BackColor = SurfaceColor, ForeColor = TextColor, HideSelection = false };
         empty = new GlassLabel { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
             ForeColor = Color.FromArgb(219, 221, 229), BackColor = SurfaceColor };
-        LockChanged += (s, e) => UpdateEmptyText();
         ContentArea.Controls.Add(list);
         ContentArea.Controls.Add(empty);
         var itemMenu = new ContextMenuStrip { Font = PanelTypography.Body };
         itemMenu.Items.Add("打开", null, (s, e) => OpenSelected());
         itemMenu.Items.Add("移回桌面", null, (s, e) => app.Restore(SelectedPaths()));
+        var delete = new ToolStripMenuItem("删除") { Name = "DeleteItem" };
+        delete.Click += (s, e) => DeleteSelected();
+        itemMenu.Items.Add(delete);
+        LockChanged += (s, e) =>
+        {
+            delete.Enabled = !Locked;
+            UpdateEmptyText();
+        };
         itemMenu.Opening += (s, e) =>
         {
             e.Cancel = list.SelectedItems.Count == 0;
-            itemMenu.Items[1].Enabled = !Locked;
+            bool editable = !Locked;
+            itemMenu.Items[1].Enabled = editable;
+            delete.Enabled = editable;
         };
         list.ContextMenuStrip = itemMenu;
+        list.KeyDown += (s, e) =>
+        {
+            if (e.KeyCode != Keys.Delete) return;
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            DeleteSelected();
+        };
         app.EnableFileHover(list);
         list.ItemActivate += (s, e) => OpenSelected();
         list.ItemDrag += (s, e) =>
@@ -1528,8 +1556,70 @@ sealed class GroupPanel : DesktopPanel
         RestoreLayout(list);
         AddIconSizeMenu();
         Hints.SetToolTip(list, "拖动图标可调整顺序");
+        delete.Enabled = !Locked;
         UpdateEmptyText();
         RefreshItems();
+    }
+
+    void DeleteSelected()
+    {
+        if (Locked) return;
+        string[] paths = SelectedPaths();
+        if (paths.Length == 0) return;
+        string prompt = paths.Length == 1
+            ? "要把「" + Path.GetFileName(paths[0]) + "」移到回收站吗？"
+            : "要把选中的 " + paths.Length + " 个项目移到回收站吗？";
+        if (MessageBox.Show(this, prompt, "删除", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
+            return;
+        DeleteItems(paths, true);
+    }
+
+    internal bool DeleteItems(IEnumerable<string> paths, bool recycle)
+    {
+        if (Locked || paths == null) return false;
+        string root;
+        try { root = Path.GetFullPath(ItemsPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar; }
+        catch (ArgumentException) { return false; }
+        catch (NotSupportedException) { return false; }
+        catch (PathTooLongException) { return false; }
+        bool removed = false;
+        foreach (string path in paths)
+        {
+            string full;
+            try { full = Path.GetFullPath(path); }
+            catch (ArgumentException) { continue; }
+            catch (NotSupportedException) { continue; }
+            catch (PathTooLongException) { continue; }
+            if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue;
+            try
+            {
+                if (Directory.Exists(full))
+                {
+                    if (recycle)
+                        Microsoft.VisualBasic.FileIO.FileSystem.DeleteDirectory(full,
+                            Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
+                            Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
+                    else Directory.Delete(full, true);
+                }
+                else if (File.Exists(full))
+                {
+                    if (recycle)
+                        Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(full,
+                            Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
+                            Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
+                    else File.Delete(full);
+                }
+                else continue;
+                removed = true;
+            }
+            catch (OperationCanceledException) { }
+            catch (IOException ex) { MessageBox.Show(this, ex.Message, "无法删除项目"); }
+            catch (UnauthorizedAccessException ex) { MessageBox.Show(this, ex.Message, "无法删除项目"); }
+        }
+        if (!removed) return false;
+        RefreshItems();
+        SaveOrder();
+        return true;
     }
 
     void UpdateEmptyText() { empty.Text = Locked ? "分组已锁定" : "把桌面图标拖到这里"; }
