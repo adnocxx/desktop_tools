@@ -73,6 +73,10 @@ sealed class TodoPanel : DesktopPanel
     ListViewItem editing;
     string draftBeforeEdit = "";
     DateTime? selectedDue, draftDueBeforeEdit;
+    internal bool HasDraft
+    {
+        get { return editing != null || input.Composing || input.TextLength != 0 || selectedDue.HasValue; }
+    }
     bool ready;
     bool fillingList;
 

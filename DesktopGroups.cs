@@ -7,24 +7,65 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 using System.Xml.Linq;
+using Microsoft.Win32;
 
 static class Program
 {
+    internal const string ShowEvent = @"Local\DesktopGroups.Show";
+    internal const string ExitEvent = @"Local\DesktopGroups.Exit";
+
     [STAThread]
     static int Main(string[] args)
     {
         if (args.Contains("--self-test")) return RunSelfTest();
+        AppDomain.CurrentDomain.UnhandledException += (s, e) => LogFailure(e.ExceptionObject as Exception);
+        if (args.Contains("--install-menu")) return DesktopMenu.SetEnabled(true) ? 0 : 1;
+        if (args.Contains("--exit"))
+        {
+            SignalRunningCopy(ExitEvent);
+            return 0;
+        }
         bool first;
         using (var mutex = new System.Threading.Mutex(true, @"Local\DesktopGroups", out first))
         {
-            if (!first) return 0;
+            if (!first)
+            {
+                SignalRunningCopy(ShowEvent);
+                return 0;
+            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             using (var app = new DesktopGroups()) Application.Run(app);
         }
         return 0;
+    }
+
+    internal static void LogFailure(Exception error)
+    {
+        if (error == null) return;
+        try
+        {
+            string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "DesktopGroups", "diagnostics.log");
+            string entry = DateTime.Now.ToString("s") + " " + error.GetType().FullName +
+                Environment.NewLine + error.StackTrace + Environment.NewLine;
+            if (File.Exists(path) && new FileInfo(path).Length > 512 * 1024) File.WriteAllText(path, entry);
+            else File.AppendAllText(path, entry);
+        }
+        catch (Exception) { /* Diagnostics must not interrupt shutdown. */ }
+    }
+
+    static void SignalRunningCopy(string eventName)
+    {
+        try
+        {
+            using (var request = EventWaitHandle.OpenExisting(eventName)) request.Set();
+        }
+        catch (WaitHandleCannotBeOpenedException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     internal static string MoveItem(string source, string folder)
@@ -53,6 +94,8 @@ static class Program
 
     static int RunSelfTest()
     {
+        using (var icon = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("AppIcon.ico"))
+            if (icon == null) return 28;
         string root = Path.Combine(Path.GetTempPath(), "DesktopGroups-" + Guid.NewGuid().ToString("N"));
         string desktop = Directory.CreateDirectory(Path.Combine(root, "desktop")).FullName;
         string first = Directory.CreateDirectory(Path.Combine(root, "first")).FullName;
@@ -280,23 +323,156 @@ static class Program
     }
 }
 
+static class DesktopMenu
+{
+    const string Prefix = @"Software\Classes\DesktopBackground\Shell\XiaoXiaoDesktop.";
+    static readonly string Exe = "\"" + Application.ExecutablePath + "\"";
+
+    [DllImport("shell32.dll")]
+    static extern void SHChangeNotify(uint change, uint flags, IntPtr item1, IntPtr item2);
+
+    static bool Matches(string verb, string argument)
+    {
+        using (var key = Registry.CurrentUser.OpenSubKey(Prefix + verb + @"\command"))
+            return key != null && String.Equals(key.GetValue("") as string, Exe + " " + argument,
+                StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool Enabled
+    {
+        get
+        {
+            try { return Matches("Start", "--show") && Matches("Exit", "--exit"); }
+            catch (Exception ex) { Program.LogFailure(ex); return false; }
+        }
+    }
+
+    static void SetVerb(string verb, string caption, string argument, bool enabled)
+    {
+        if (!enabled)
+        {
+            if (Matches(verb, argument)) Registry.CurrentUser.DeleteSubKeyTree(Prefix + verb, false);
+            return;
+        }
+        using (var key = Registry.CurrentUser.CreateSubKey(Prefix + verb))
+        {
+            key.SetValue("", caption);
+            key.SetValue("Icon", Exe + ",0");
+            using (var command = key.CreateSubKey("command")) command.SetValue("", Exe + " " + argument);
+        }
+    }
+
+    internal static bool SetEnabled(bool enabled)
+    {
+        try
+        {
+            SetVerb("Start", "启动小小桌面", "--show", enabled);
+            SetVerb("Exit", "关闭小小桌面", "--exit", enabled);
+            SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
+            return Enabled == enabled;
+        }
+        catch (Exception ex) { Program.LogFailure(ex); return false; }
+    }
+}
+
+sealed class ShellHook : NativeWindow
+{
+    const int ResumeMessage = 0x8000 + 1;
+    const int ShowMessage = 0x8000 + 2;
+    const int ExitMessage = 0x8000 + 3;
+    readonly int taskbarCreated;
+    readonly Action<bool> wake;
+    readonly Action close;
+
+    internal ShellHook(Action<bool> wake, Action close)
+    {
+        this.wake = wake;
+        this.close = close;
+        taskbarCreated = RegisterWindowMessage("TaskbarCreated");
+        CreateHandle(new CreateParams
+        {
+            Caption = "小小桌面",
+            Style = unchecked((int)0x80000000),
+            ExStyle = 0x00000080 | 0x08000000,
+            Width = 0,
+            Height = 0
+        });
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int RegisterWindowMessage(string name);
+
+    [DllImport("user32.dll")]
+    static extern bool PostMessage(IntPtr hwnd, int message, IntPtr wparam, IntPtr lparam);
+
+    internal void RequestResume()
+    {
+        if (Handle != IntPtr.Zero) PostMessage(Handle, ResumeMessage, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    internal void RequestCommand(bool exit)
+    {
+        if (Handle != IntPtr.Zero) PostMessage(Handle, exit ? ExitMessage : ShowMessage, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        const int power = 0x0218;
+        if (message.Msg == ExitMessage) { close(); return; }
+        if (message.Msg == taskbarCreated || message.Msg == 0x007E || message.Msg == 0x0320 ||
+            (message.Msg == 0x001A && message.WParam == new IntPtr(0x0014))) wake(false);
+        else if (message.Msg == ResumeMessage) wake(false);
+        else if (message.Msg == ShowMessage) wake(true);
+        else if (message.Msg == power)
+        {
+            int code = message.WParam.ToInt32();
+            if (code == 0x0012 || code == 0x0007) wake(false);
+        }
+        base.WndProc(ref message);
+    }
+}
+
 sealed class DesktopGroups : ApplicationContext
 {
     readonly string root;
     readonly string desktop;
     readonly List<GroupPanel> groups = new List<GroupPanel>();
     readonly NotifyIcon tray;
+    readonly Icon mark;
     readonly TodoPanel todos;
+    internal static Icon WindowMark;
+    readonly bool sessionOwned;
+    EventWaitHandle showRequest, exitRequest;
+    Thread commandThread;
+    ShellHook shell;
+    System.Windows.Forms.Timer wakeTimer, desktopTimer;
+    bool showAllOnWake;
     ListViewItem hoverSelection;
-    bool exiting;
+    volatile bool exiting;
+    bool confirmingExit;
     bool appearancePending;
     internal int BackgroundOpacity { get; private set; }
     internal bool LiquidGlass { get; private set; }
     internal event Action BackgroundOpacityChanged;
     internal event Action LiquidGlassChanged;
 
+    static Icon LoadMark(Size size)
+    {
+        using (var stream = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("AppIcon.ico"))
+        {
+            if (stream == null) return (Icon)SystemIcons.Application.Clone();
+            return new Icon(stream, size);
+        }
+    }
+
     public DesktopGroups(string testRoot = null, string testDesktop = null)
     {
+        sessionOwned = testRoot == null;
+        if (sessionOwned)
+        {
+            showRequest = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ShowEvent);
+            exitRequest = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ExitEvent);
+        }
         root = testRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DesktopGroups");
         desktop = testDesktop ?? Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
         Directory.CreateDirectory(root);
@@ -304,12 +480,25 @@ sealed class DesktopGroups : ApplicationContext
         LoadAppearance(folders);
         var menu = new ContextMenuStrip { Font = PanelTypography.Body };
         menu.Items.Add("新建分组", null, (s, e) => AddGroup());
-        menu.Items.Add("显示所有分组", null, (s, e) => ShowGroups());
+        menu.Items.Add("显示所有分组", null, (s, e) => BringDesktopBack(true));
         menu.Items.Add("待办事项", null, (s, e) => OpenTodos());
         menu.Items.Add("整理桌面文件…", null, (s, e) => ImportFiles());
-        menu.Items.Add("退出", null, (s, e) => ExitThread());
-        tray = new NotifyIcon { Icon = SystemIcons.Application, Text = "桌面分组", ContextMenuStrip = menu, Visible = testRoot == null };
-        tray.DoubleClick += (s, e) => ShowGroups();
+        if (sessionOwned)
+        {
+            var desktopMenu = new ToolStripMenuItem("桌面右键菜单");
+            menu.Opening += (s, e) => desktopMenu.Checked = DesktopMenu.Enabled;
+            desktopMenu.Click += (s, e) =>
+            {
+                if (!DesktopMenu.SetEnabled(!desktopMenu.Checked))
+                    MessageBox.Show("无法更新当前账户的桌面右键菜单。", "小小桌面");
+            };
+            menu.Items.Add(desktopMenu);
+        }
+        menu.Items.Add("退出", null, (s, e) => RequestExit());
+        mark = LoadMark(SystemInformation.SmallIconSize);
+        WindowMark = LoadMark(new Size(32, 32));
+        tray = new NotifyIcon { Icon = mark, Text = "小小桌面", ContextMenuStrip = menu, Visible = testRoot == null };
+        tray.DoubleClick += (s, e) => BringDesktopBack(true);
         foreach (string folder in folders)
             groups.Add(new GroupPanel(this, folder));
         if (groups.Count == 0)
@@ -320,6 +509,102 @@ sealed class DesktopGroups : ApplicationContext
         todos = new TodoPanel(this, root, InitialTodoBounds());
         foreach (var group in groups) group.ShowOnDesktop();
         if (todos.OpenOnStartup) todos.ShowOnDesktop();
+        if (!sessionOwned) return;
+        shell = new ShellHook(ScheduleWake, RequestExit);
+        SystemEvents.PowerModeChanged += OnPowerMode;
+        SystemEvents.SessionSwitch += OnSessionSwitch;
+        Application.ThreadException += OnThreadException;
+        commandThread = new Thread(WaitForCommand) { IsBackground = true, Name = "小小桌面" };
+        commandThread.Start();
+        ScheduleWake(false);
+        desktopTimer = new System.Windows.Forms.Timer { Interval = 10000 };
+        desktopTimer.Tick += (s, e) => DesktopPanel.CheckDesktopLayer();
+        desktopTimer.Start();
+    }
+
+    void OnThreadException(object sender, ThreadExceptionEventArgs e)
+    {
+        Program.LogFailure(e.Exception);
+        if (exiting) return;
+        try { tray.ShowBalloonTip(4000, "小小桌面", "操作未完成，已记录异常。双击程序可重新显示窗口。", ToolTipIcon.Warning); }
+        catch (System.ComponentModel.Win32Exception) { /* Explorer may still be restarting. */ }
+    }
+
+    void RequestExit()
+    {
+        if (exiting || confirmingExit) return;
+        confirmingExit = true;
+        try
+        {
+            if (Application.OpenForms.Cast<Form>().Any(f => f.Modal)) return;
+            if (todos.HasDraft && MessageBox.Show("待办内容尚未保存，放弃编辑并退出小小桌面？",
+                "小小桌面", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2)
+                != DialogResult.Yes) return;
+            ExitThread();
+        }
+        finally { confirmingExit = false; }
+    }
+
+    void OnPowerMode(object sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume && shell != null) shell.RequestResume();
+    }
+
+    void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+    {
+        if (e.Reason == SessionSwitchReason.SessionUnlock && shell != null) shell.RequestResume();
+    }
+
+    void WaitForCommand()
+    {
+        var requests = new WaitHandle[] { exitRequest, showRequest };
+        while (!exiting)
+        {
+            int command = WaitHandle.WaitAny(requests);
+            if (!exiting) shell.RequestCommand(command == 0);
+        }
+    }
+
+    void ScheduleWake(bool showAll)
+    {
+        if (exiting) return;
+        if (showAll) showAllOnWake = true;
+        if (wakeTimer == null)
+        {
+            wakeTimer = new System.Windows.Forms.Timer { Interval = 800 };
+            wakeTimer.Tick += (s, e) =>
+            {
+                wakeTimer.Stop();
+                bool all = showAllOnWake;
+                showAllOnWake = false;
+                BringDesktopBack(all);
+            };
+        }
+        wakeTimer.Stop();
+        wakeTimer.Start();
+    }
+
+    void BringDesktopBack(bool showAll)
+    {
+        if (exiting) return;
+        if (!showAll) RefreshTray();
+        DesktopPanel.InvalidateDesktopAnchor();
+        if (showAll)
+        {
+            ShowGroups();
+            if (todos.OpenOnStartup) todos.ShowOnDesktop();
+        }
+        foreach (var panel in Application.OpenForms.OfType<DesktopPanel>().ToArray())
+            if (panel.Visible) panel.RepairAfterResume();
+    }
+
+    void RefreshTray()
+    {
+        if (!sessionOwned) return;
+        tray.Visible = false;
+        tray.Icon = mark;
+        tray.Text = "小小桌面";
+        tray.Visible = true;
     }
 
     static XElement ReadAppearanceSource(string path)
@@ -583,10 +868,26 @@ sealed class DesktopGroups : ApplicationContext
     protected override void ExitThreadCore()
     {
         exiting = true;
+        if (sessionOwned)
+        {
+            Application.ThreadException -= OnThreadException;
+            SystemEvents.PowerModeChanged -= OnPowerMode;
+            SystemEvents.SessionSwitch -= OnSessionSwitch;
+            exitRequest.Set();
+            commandThread.Join();
+            exitRequest.Dispose();
+            showRequest.Dispose();
+        }
+        if (desktopTimer != null) desktopTimer.Dispose();
+        if (wakeTimer != null) wakeTimer.Dispose();
         SaveAppearance();
         foreach (var group in groups) group.Close();
         todos.Close();
+        if (shell != null) shell.DestroyHandle();
         tray.Dispose();
+        if (mark != null) mark.Dispose();
+        if (WindowMark != null) WindowMark.Dispose();
+        WindowMark = null;
         base.ExitThreadCore();
     }
 
@@ -878,7 +1179,7 @@ sealed class GroupPanel : DesktopPanel
     public string ItemsPath { get; private set; }
 
     public GroupPanel(DesktopGroups app, string folder)
-        : base(app, Path.Combine(folder, "panel.xml"), "桌面分组", "分组", new Rectangle(15, 20, 296, 226), 115)
+        : base(app, Path.Combine(folder, "panel.xml"), "小小桌面", "分组", new Rectangle(15, 20, 296, 226), 115)
     {
         this.app = app;
         Folder = folder;
@@ -952,16 +1253,20 @@ sealed class GroupPanel : DesktopPanel
 
     public void RefreshItems()
     {
+        string[] entries;
+        try { entries = Directory.GetFileSystemEntries(ItemsPath); }
+        catch (IOException ex) { Program.LogFailure(ex); return; }
+        catch (UnauthorizedAccessException ex) { Program.LogFailure(ex); return; }
         list.BeginUpdate();
         try
         {
             list.Items.Clear();
             icons.Images.Clear();
-            foreach (string path in Directory.GetFileSystemEntries(ItemsPath).OrderBy(p => Path.GetFileName(p), StringComparer.CurrentCultureIgnoreCase))
+            // Create the native list up front so Add copies the pixels before each bitmap is disposed.
+            if (icons.Handle == IntPtr.Zero) throw new InvalidOperationException("无法创建图标列表。");
+            foreach (string path in entries.OrderBy(p => Path.GetFileName(p), StringComparer.CurrentCultureIgnoreCase))
             {
-                using (Icon icon = ShellIcon(path))
-                using (Bitmap bitmap = icon.ToBitmap())
-                    icons.Images.Add(new Bitmap(bitmap));
+                using (Bitmap bitmap = ReadIcon(path)) icons.Images.Add(bitmap);
                 string name = Path.GetFileName(path);
                 if (String.Equals(Path.GetExtension(name), ".lnk", StringComparison.OrdinalIgnoreCase) && !Directory.Exists(path))
                     name = Path.GetFileNameWithoutExtension(name);
@@ -973,6 +1278,15 @@ sealed class GroupPanel : DesktopPanel
         finally { list.EndUpdate(); }
         list.FitFileCaptions();
         list.UpdateIconWorkArea();
+    }
+
+    static Bitmap ReadIcon(string path)
+    {
+        try { using (Icon icon = ShellIcon(path)) return icon.ToBitmap(); }
+        catch (ArgumentException ex) { Program.LogFailure(ex); }
+        catch (ExternalException ex) { Program.LogFailure(ex); }
+        catch (IOException ex) { Program.LogFailure(ex); }
+        return SystemIcons.Application.ToBitmap();
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]

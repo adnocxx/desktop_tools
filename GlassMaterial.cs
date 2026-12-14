@@ -48,7 +48,9 @@ static class GlassMaterial
     static bool SetAccent(IntPtr window, int state, uint tint)
     {
         // WCA_ACCENT_POLICY uses an ABGR tint. Only use the optional entry point if available.
-        var policy = new AccentPolicy { State = state, Tint = tint };
+        // Transparent gradients otherwise start with the system accent until the tint changes.
+        const int useGradientColor = 2;
+        var policy = new AccentPolicy { State = state, Flags = state == 2 ? useGradientColor : 0, Tint = tint };
         int size = Marshal.SizeOf(typeof(AccentPolicy));
         IntPtr buffer = Marshal.AllocHGlobal(size);
         try

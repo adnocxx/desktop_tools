@@ -83,6 +83,8 @@ abstract class DesktopPanel : Form
     IconListView iconGrid;
     int iconColumns;
     bool materialReady, applyingMaterial, transparencyAllowed, changingLayer;
+    int repairAttempts;
+    System.Windows.Forms.Timer repairTimer;
     Size expandedSize;
     bool collapsed;
 
@@ -103,6 +105,85 @@ abstract class DesktopPanel : Form
 
     [DllImport("user32.dll")]
     static extern bool SetWindowPos(IntPtr handle, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")]
+    static extern IntPtr GetWindow(IntPtr handle, uint command);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr FindWindow(string className, string windowName);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr FindWindowEx(IntPtr parent, IntPtr child, string className, string windowName);
+    [DllImport("user32.dll")]
+    static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
+    delegate bool EnumWindowsProc(IntPtr handle, IntPtr parameter);
+
+    static int anchorGeneration;
+    static int cachedAnchorGeneration = -1;
+    static IntPtr cachedIconHost;
+
+    internal static void InvalidateDesktopAnchor()
+    {
+        anchorGeneration++;
+    }
+
+    static IntPtr IconHost()
+    {
+        if (cachedAnchorGeneration == anchorGeneration && cachedIconHost != IntPtr.Zero &&
+            FindWindowEx(cachedIconHost, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero)
+            return cachedIconHost;
+        IntPtr progman = FindWindow("Progman", null);
+        IntPtr host = progman != IntPtr.Zero && FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero
+            ? progman : IntPtr.Zero;
+        if (host == IntPtr.Zero)
+        {
+            EnumWindows((handle, parameter) =>
+            {
+                if (FindWindowEx(handle, IntPtr.Zero, "SHELLDLL_DefView", null) == IntPtr.Zero) return true;
+                host = handle;
+                return false;
+            }, IntPtr.Zero);
+        }
+        cachedIconHost = host;
+        cachedAnchorGeneration = anchorGeneration;
+        return host;
+    }
+
+    internal static void CheckDesktopLayer()
+    {
+        // Explorer can replace the desktop after sign-in or resume without restarting our process.
+        IntPtr host = IconHost();
+        if (host == IntPtr.Zero) return;
+        var panels = new Dictionary<IntPtr, DesktopPanel>();
+        foreach (Form form in Application.OpenForms)
+        {
+            var panel = form as DesktopPanel;
+            if (panel != null && panel.Visible && panel.IsHandleCreated && !panel.TopMost)
+                panels[panel.Handle] = panel;
+        }
+        if (panels.Count == 0) return;
+        var obscured = new List<DesktopPanel>();
+        bool behindDesktop = false;
+        EnumWindows((handle, parameter) =>
+        {
+            if (handle == host) behindDesktop = true;
+            DesktopPanel panel;
+            if (panels.TryGetValue(handle, out panel))
+            {
+                if (behindDesktop || panel.WindowState == FormWindowState.Minimized) obscured.Add(panel);
+                panels.Remove(handle);
+            }
+            return panels.Count != 0;
+        }, IntPtr.Zero);
+        foreach (var panel in obscured) panel.RepairAfterResume();
+    }
+
+    static IntPtr DesktopSlot(IntPtr self)
+    {
+        IntPtr icons = IconHost();
+        if (icons == IntPtr.Zero) return HwndBottom;
+        IntPtr above = GetWindow(icons, 3);
+        for (int guard = 0; guard < 8 && (above == self || above == icons); guard++)
+            above = above == IntPtr.Zero ? IntPtr.Zero : GetWindow(above, 3);
+        return above == IntPtr.Zero ? HwndBottom : above;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     struct WindowPosition
@@ -118,6 +199,7 @@ abstract class DesktopPanel : Form
         Rectangle initialBounds, int minimumHeight, bool rememberVisibility = false)
     {
         organizer = app;
+        if (DesktopGroups.WindowMark != null) Icon = DesktopGroups.WindowMark;
         this.settingsFile = settingsFile;
         this.panelKind = panelKind;
         this.minimumHeight = minimumHeight;
@@ -127,6 +209,7 @@ abstract class DesktopPanel : Form
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         ShowInTaskbar = false;
+        MinimizeBox = false;
         Bounds = initialBounds;
         BackColor = SurfaceColor;
         ForeColor = TextColor;
@@ -210,6 +293,7 @@ abstract class DesktopPanel : Form
         {
             app.BackgroundOpacityChanged -= ApplySharedOpacity;
             app.LiquidGlassChanged -= ApplySharedGlass;
+            if (repairTimer != null) repairTimer.Dispose();
             Hints.Dispose();
             PanelMenu.Dispose();
         };
@@ -311,11 +395,53 @@ abstract class DesktopPanel : Form
         if (!TopMost && IsHandleCreated) SetWindowPos(Handle, HwndBottom, 0, 0, 0, 0, 0x0013);
     }
 
+    public void RepairAfterResume()
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        repairAttempts = 0;
+        TryRepairSurface();
+        if (!Visible) return;
+        if (repairTimer == null)
+        {
+            repairTimer = new System.Windows.Forms.Timer { Interval = 1200 };
+            repairTimer.Tick += (s, e) =>
+            {
+                if (IsDisposed || !Visible || !GlassMaterial.TransparencyAllowed() || repairAttempts >= 4)
+                {
+                    repairTimer.Stop();
+                    return;
+                }
+                if (CompositedSurface)
+                {
+                    // A successful call before the wallpaper loads can still leave the system tint.
+                    repairTimer.Stop();
+                    ApplySharedOpacity();
+                    return;
+                }
+                TryRepairSurface();
+            };
+        }
+        repairTimer.Start();
+    }
+
+    void TryRepairSurface()
+    {
+        repairAttempts++;
+        if (IsDisposed || !IsHandleCreated || !Visible) return;
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        KeepOnScreen();
+        ApplyMaterial();
+        if (TopMost) SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0013);
+        else LowerToDesktop();
+        Invalidate(true);
+    }
+
     public void ShowOnDesktop()
     {
-        if (Visible) return;
-        Show();
+        if (!Visible) Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         LowerToDesktop();
+        if (CompositedSurface) ApplySharedOpacity();
     }
 
     HeaderIconButton HeaderButton(int indexFromRight, string name, HeaderGlyph glyph)
@@ -419,13 +545,15 @@ abstract class DesktopPanel : Form
         if (message.Msg == windowPosChanging && floatingOption != null && !changingLayer)
         {
             // An activation must not swap adjacent glass panels: their shadows sample each other.
+            // HWND_BOTTOM after sleep lands behind the wallpaper, so pin that request above the desktop icons.
             var position = (WindowPosition)Marshal.PtrToStructure(message.LParam, typeof(WindowPosition));
-            if ((position.Flags & noZOrder) == 0 && position.After != HwndBottom)
+            if ((position.Flags & noZOrder) == 0)
             {
+                bool toBottom = position.After == HwndBottom;
                 bool layerChange = position.After == new IntPtr(-1) || position.After == new IntPtr(-2);
-                if (!floatingOption.Checked && (!Visible || layerChange))
-                    position.After = HwndBottom;
-                else if (Visible && !layerChange)
+                if (!floatingOption.Checked && (toBottom || !Visible || layerChange))
+                    position.After = DesktopSlot(Handle);
+                else if (Visible && !layerChange && !toBottom)
                     position.Flags |= noZOrder;
                 Marshal.StructureToPtr(position, message.LParam, false);
             }

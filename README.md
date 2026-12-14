@@ -1,38 +1,27 @@
-# 桌面分组
-
-## 给 AI 的部署提示词
-
-把下面这一段交给负责部署的 AI：
-
-```
-你在 Windows 上部署「桌面分组」。这是一个不进任务栏的桌面工具：用浮动窗口收纳桌面图标，并带一个待办窗口。源码是 DesktopGroups.cs、DesktopPanel.cs、TodoPanel.cs、GlassMaterial.cs 和 DesktopGroups.manifest。
-
-按这个顺序做：
-1. 确认系统是 Windows 10 或更高版本，并且存在 C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe。不要安装额外运行时，也不要修改 git 配置。
-2. 在仓库目录编译：
-   C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /utf8output /win32manifest:DesktopGroups.manifest /out:DesktopGroups.exe /reference:System.Windows.Forms.dll,System.Drawing.dll,System.Xml.Linq.dll,Microsoft.VisualBasic.dll DesktopGroups.cs DesktopPanel.cs TodoPanel.cs GlassMaterial.cs
-3. 运行 DesktopGroups.exe --self-test。退出码必须是 0。自测只使用临时目录，不要改用户的真实桌面，也不要读写 %LOCALAPPDATA%\DesktopGroups。
-4. 把 DesktopGroups.exe 留在用户会长期保留的目录。这个文件若正在运行，先让它正常退出再覆盖。覆盖程序时保留用户数据。
-5. 启动 DesktopGroups.exe。同一 Windows 账户只能有一个实例。第一次运行会创建「工作」和「常用」两个分组，并在通知区域显示「桌面分组」。
-6. 不要把桌面文件复制进分组，程序会自己移动它们。分组中的文件位于 %LOCALAPPDATA%\DesktopGroups\<分组 ID>\items。禁止删除 %LOCALAPPDATA%\DesktopGroups。
-7. 只有用户明确要求登录后自动打开时，才为这个 exe 建立快捷方式并放进 shell:startup。
-
-全局外观写在 %LOCALAPPDATA%\DesktopGroups\appearance.xml。opacity 是 0 到 100 的背景不透明度，glass 是 true 或 false，表示所有窗口共用的液态玻璃开关。这两项不要拆回各个窗口单独保存。
-```
+# 小小桌面
 
 在 Windows 桌面上放一组不进任务栏的浮动窗口，用来收纳桌面图标，并附带一个待办窗口。窗口默认是深色液态玻璃，可以调不透明度。
 
-拖进分组的是**移动**，不是复制。原文件会离开桌面，进到当前用户的数据目录里。需要时可以再移回桌面。
+**拖入分组会移动原文件。** 需要取回时，右键图标选择「移回桌面」。
 
-## 准备
+## 快速开始
 
 需要 Windows 10 或更高版本。同一账户只能开一份。
 
-1. 把 `桌面分组-Windows.zip` 解压到一个打算长期保留的文件夹，或直接使用本仓库里的 `DesktopGroups.exe`。
+1. 把 [桌面分组-Windows.zip](./桌面分组-Windows.zip) 解压到一个打算长期保留的文件夹，或直接使用本仓库里的 `DesktopGroups.exe`。
 2. 双击 `DesktopGroups.exe`。
-3. 第一次打开会在桌面上出现「工作」和「常用」两个分组，通知区域会出现「桌面分组」图标。
+3. 第一次打开会在桌面上出现「工作」和「常用」两个分组，通知区域会出现「小小桌面」图标。
 
-双击通知区域图标，可以重新显示所有分组。
+## 桌面右键菜单
+
+右键通知区域的「小小桌面」图标，勾选「桌面右键菜单」。在桌面空白处右键，Windows 11 可点「显示更多选项」。在经典菜单的第二栏查找以下两项，具体顺序由 Windows 和已安装的应用决定。
+
+- 「启动小小桌面」会打开程序。如果程序已在运行，会重新显示分组并刷新窗口背景。双击程序或通知区域图标也能找回窗口。
+- 「关闭小小桌面」会退出程序，保留分组、已保存的待办和开机自启设置。待办还有未保存的编辑时会先询问。
+
+若菜单没有出现，先关闭已打开的菜单。双击解压目录里的 DesktopGroups.exe，在通知区域取消勾选「桌面右键菜单」再重新勾选，然后重新右键桌面空白处。
+
+此菜单只对当前 Windows 账户生效。移动或删除程序前可取消勾选，换目录后在新位置重新勾选。启动和休眠唤醒后程序会重新应用全局外观。遇到异常时，可查看 %LOCALAPPDATA%\DesktopGroups\diagnostics.log。
 
 ## 使用分组
 
@@ -108,14 +97,40 @@
 2. 按 `Win + R`，输入 `shell:startup`，回车。
 3. 把快捷方式放进打开的文件夹。
 
-以后登录这个账户就会自动启动。要退出程序，右键通知区域的「桌面分组」，选择「退出」。关掉某个分组窗口不会退出程序。
+以后登录这个账户就会自动启动。要退出程序，右键通知区域的「小小桌面」，选择「退出」。关掉某个分组窗口不会退出程序。
+
+## 更新与恢复
+
+- 更新版本前先退出小小桌面，再用新版覆盖原目录中的 DesktopGroups.exe。保留数据目录即可沿用分组、待办和外观。
+- 启动时会重新应用背景颜色，减少半透明窗口泛白。休眠唤醒或资源管理器重启后，程序会检查窗口是否落到桌面后方。
+- 如果窗口仍未出现，选择「启动小小桌面」。遇到意外退出时，可查看 %LOCALAPPDATA%\DesktopGroups\diagnostics.log 中记录的异常时间和调用栈。
 
 ## 从源码编译
 
-源码是四个 C# 文件，目标框架是随 Windows 提供的 .NET Framework 4。在仓库目录中执行：
+源码是四个 C# 文件和 AppIcon.ico，目标框架是随 Windows 提供的 .NET Framework 4。在仓库目录中执行：
 
 ```bat
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /utf8output /win32manifest:DesktopGroups.manifest /out:DesktopGroups.exe /reference:System.Windows.Forms.dll,System.Drawing.dll,System.Xml.Linq.dll,Microsoft.VisualBasic.dll DesktopGroups.cs DesktopPanel.cs TodoPanel.cs GlassMaterial.cs
+C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /utf8output /win32manifest:DesktopGroups.manifest /win32icon:AppIcon.ico /resource:AppIcon.ico,AppIcon.ico /out:DesktopGroups.exe /reference:System.Windows.Forms.dll,System.Drawing.dll,System.Xml.Linq.dll,Microsoft.VisualBasic.dll DesktopGroups.cs DesktopPanel.cs TodoPanel.cs GlassMaterial.cs
 ```
 
 `DesktopGroups.exe --self-test` 会在临时目录里检查移动文件、分组布局和待办，不改动真实桌面。
+
+## 给 AI 的部署提示词
+
+把下面这一段交给负责部署的 AI：
+
+```
+你在 Windows 上部署「小小桌面」。这是一个不进任务栏的桌面工具：用浮动窗口收纳桌面图标，并带一个待办窗口。源码是 DesktopGroups.cs、DesktopPanel.cs、TodoPanel.cs、GlassMaterial.cs、DesktopGroups.manifest 和 AppIcon.ico。程序文件名仍然是 DesktopGroups.exe，数据目录仍然是 %LOCALAPPDATA%\DesktopGroups。通知区域显示的名字是「小小桌面」，图标用 AppIcon.ico。
+
+按这个顺序做：
+1. 确认系统是 Windows 10 或更高版本，并且存在 C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe。不要安装额外运行时，也不要修改 git 配置。
+2. 在仓库目录编译：
+   C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /utf8output /win32manifest:DesktopGroups.manifest /win32icon:AppIcon.ico /resource:AppIcon.ico,AppIcon.ico /out:DesktopGroups.exe /reference:System.Windows.Forms.dll,System.Drawing.dll,System.Xml.Linq.dll,Microsoft.VisualBasic.dll DesktopGroups.cs DesktopPanel.cs TodoPanel.cs GlassMaterial.cs
+3. 运行 DesktopGroups.exe --self-test。退出码必须是 0。自测只使用临时目录，不要改用户的真实桌面，也不要读写 %LOCALAPPDATA%\DesktopGroups。
+4. 把 DesktopGroups.exe 留在用户会长期保留的目录。这个文件若正在运行，先让它正常退出再覆盖。覆盖程序时保留用户数据。
+5. 启动 DesktopGroups.exe。同一 Windows 账户只能有一个实例。第一次运行会创建「工作」和「常用」两个分组，并在通知区域显示「小小桌面」。已经在运行时再启动一次，会把窗口重新显示出来，而不是再开一份。
+6. 不要把桌面文件复制进分组，程序会自己移动它们。分组中的文件位于 %LOCALAPPDATA%\DesktopGroups\<分组 ID>\items。禁止删除 %LOCALAPPDATA%\DesktopGroups。
+7. 只有用户明确要求登录后自动打开时，才为这个 exe 建立快捷方式并放进 shell:startup。
+
+全局外观写在 %LOCALAPPDATA%\DesktopGroups\appearance.xml。opacity 是 0 到 100 的背景不透明度，glass 是 true 或 false，表示所有窗口共用的液态玻璃开关。这两项不要拆回各个窗口单独保存。
+```
