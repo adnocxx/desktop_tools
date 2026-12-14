@@ -360,7 +360,10 @@ abstract class DesktopPanel : Form
         if (grid != null)
         {
             if (iconColumns < 1)
+            {
                 iconColumns = loaded ? Math.Max(1, expandedSize.Width / grid.IconCellSize.Width) : 3;
+                ApplyIconColumnWidth();
+            }
             AddColumnMenu();
         }
         KeepOnScreen();
@@ -634,14 +637,13 @@ abstract class DesktopPanel : Form
     const int SnapGap = 8;
 
     // Match edges. Windows that sit beside or above one another keep a small gap instead of touching.
-    // The top edge follows the nearest window on the right, not one further along the row.
+    // Side-by-side snapping aligns nearby top edges regardless of window height.
     internal static Point SnapEdges(Rectangle moving, Rectangle[] others, int limit, int gap)
     {
         int x = moving.X, y = moving.Y;
         int bestX = limit + 1, bestY = limit + 1;
-        int bestRightVertical = int.MaxValue;
-        bool followRight = false;
-        Rectangle rightNeighbor = Rectangle.Empty;
+        int bestSide = 0, bestSideVertical = int.MaxValue;
+        int neighborTop = moving.Top;
         foreach (Rectangle other in others)
         {
             int besideRight = other.Left - moving.Width - gap;
@@ -652,23 +654,20 @@ abstract class DesktopPanel : Form
             {
                 int edge = xs[i];
                 int distance = Math.Abs(edge - moving.X);
-                bool rightSide = i == 3;
+                // At equal horizontal distance, prefer the right neighbor, then the left neighbor.
+                int side = i == 3 ? 2 : i == 2 ? 1 : 0;
                 int vertical = Math.Abs(other.Top - moving.Y);
                 bool closer = distance < Math.Abs(bestX);
                 bool sameX = distance == Math.Abs(bestX);
-                bool preferRight = sameX && rightSide && !followRight;
-                bool nearerRow = rightSide && followRight && sameX && vertical < bestRightVertical;
-                if (distance <= limit && (closer || preferRight || nearerRow))
+                bool preferSide = sameX && side > bestSide;
+                bool nearerRow = sameX && side != 0 && side == bestSide && vertical < bestSideVertical;
+                if (distance <= limit && (closer || preferSide || nearerRow))
                 {
                     bestX = edge - moving.X;
                     x = edge;
-                    followRight = rightSide;
-                    if (rightSide)
-                    {
-                        rightNeighbor = other;
-                        bestRightVertical = vertical;
-                    }
-                    else bestRightVertical = int.MaxValue;
+                    bestSide = side;
+                    bestSideVertical = vertical;
+                    neighborTop = other.Top;
                 }
             }
             int[] ys = {
@@ -684,7 +683,7 @@ abstract class DesktopPanel : Form
                 }
             }
         }
-        if (followRight) y = rightNeighbor.Top;
+        if (bestSide != 0 && bestSideVertical <= limit) y = neighborTop;
         return new Point(x, y);
     }
 

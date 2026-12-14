@@ -302,6 +302,15 @@ static class Program
         if (DesktopPanel.SnapEdges(new Rectangle(400, 400, 180, 140), other, 12, 8) != new Point(400, 400)) return false;
         Point beside = DesktopPanel.SnapEdges(new Rectangle(224, 100, 180, 140), other, 12, 8);
         if (beside.X != 228 || beside.Y != 100) return false;
+        Point rightOfTall = DesktopPanel.SnapEdges(new Rectangle(224, 112, 180, 55), other, 12, 8);
+        if (rightOfTall != new Point(228, 100)) return false;
+        Point rightOfTallOutsideReach = DesktopPanel.SnapEdges(new Rectangle(224, 113, 180, 55), other, 12, 8);
+        if (rightOfTallOutsideReach != new Point(228, 113)) return false;
+        var shortRight = new[] { new Rectangle(400, 100, 180, 55) };
+        Point leftOfShort = DesktopPanel.SnapEdges(new Rectangle(208, 112, 180, 250), shortRight, 12, 8);
+        if (leftOfShort != new Point(212, 100)) return false;
+        Point leftOfShortOutsideReach = DesktopPanel.SnapEdges(new Rectangle(208, 113, 180, 250), shortRight, 12, 8);
+        if (leftOfShortOutsideReach != new Point(212, 113)) return false;
         Point aligned = DesktopPanel.SnapEdges(new Rectangle(48, 108, 180, 140), other, 12, 8);
         if (aligned.X != 40 || aligned.Y != 100) return false;
         // The nearest window on the right owns the top. A window further right does not.
@@ -316,8 +325,8 @@ static class Program
             new Rectangle(400, 100, 180, 140) };
         Point upper = DesktopPanel.SnapEdges(new Rectangle(212, 108, 180, 140), column, 12, 8);
         if (upper.X != 212 || upper.Y != 100) return false;
-        Point lower = DesktopPanel.SnapEdges(new Rectangle(212, 880, 180, 140), column, 12, 8);
-        if (lower.Y != 900) return false;
+        Point lower = DesktopPanel.SnapEdges(new Rectangle(208, 880, 180, 140), column, 12, 8);
+        if (lower != new Point(212, 880)) return false;
 
         var neighbor = new[] { new Rectangle(400, 100, 180, 140) };
         Rectangle resized = DesktopPanel.SnapResize(new Rectangle(40, 100, 350, 130), neighbor, 12, 8);
