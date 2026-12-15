@@ -205,10 +205,11 @@ static class Program
                         if (resized.Size != snapped) return 14;
                     }
                     var sizeMenu = (ToolStripMenuItem)panels[0].Controls.Find("PanelOptions", true).Single().ContextMenuStrip.Items["IconSize"];
-                    if (!sizeMenu.Enabled || sizeMenu.DropDownItems.Count != 4) return 31;
+                    var size72 = sizeMenu.DropDownItems.OfType<ToolStripMenuItem>().SingleOrDefault(choice => (int)choice.Tag == 72);
+                    if (!sizeMenu.Enabled || sizeMenu.DropDownItems.Count != 5 || size72 == null) return 31;
                     int beforeColumns = (int)XElement.Load(Path.Combine(panels[1].Folder, "panel.xml")).Attribute("columns");
-                    app.SetIconSize(96);
-                    int wideSlot = GroupPanel.IconSlotWidth(96);
+                    size72.PerformClick();
+                    int wideSlot = GroupPanel.IconSlotWidth(72);
                     var sized = (IconListView)panels[1].Controls.Find("GroupIcons", true).Single();
                     var otherIcons = (IconListView)panels[0].Controls.Find("GroupIcons", true).Single();
                     XElement sizedSettings = XElement.Load(Path.Combine(panels[1].Folder, "panel.xml"));
@@ -216,7 +217,7 @@ static class Program
                     var sharedAppearance = XElement.Load(Path.Combine(Path.GetDirectoryName(panels[1].Folder), "appearance.xml"));
                     if (sized.IconCellSize.Width != wideSlot || otherIcons.IconCellSize.Width != wideSlot
                         || panels[1].Width != sizedColumns * wideSlot || sizedColumns != beforeColumns
-                        || (int?)sharedAppearance.Attribute("iconSize") != 96) return 31;
+                        || (int?)sharedAppearance.Attribute("iconSize") != 72) return 31;
                     using (var sizedAgain = new GroupPanel(app, panels[1].Folder))
                     {
                         sizedAgain.Show();
@@ -241,6 +242,7 @@ static class Program
             {
                 try
                 {
+                    if (relaunched.IconSize != 72) return 31;
                     if (Application.OpenForms.OfType<TodoPanel>().Any(p => p.Visible)) return 18;
                     relaunched.OpenTodos();
                     var todo = Application.OpenForms.OfType<TodoPanel>().Single();
@@ -924,7 +926,7 @@ sealed class DesktopGroups : ApplicationContext
 
     internal static bool IsIconSize(int size)
     {
-        return size == 32 || size == 48 || size == 64 || size == 96;
+        return size == 32 || size == 48 || size == 64 || size == 72 || size == 96;
     }
 
     internal void SetIconSize(int size)
@@ -1911,8 +1913,8 @@ sealed class GroupPanel : DesktopPanel
     void AddIconSizeMenu()
     {
         var sizes = new ToolStripMenuItem("图标大小") { Name = "IconSize" };
-        int[] presets = { 32, 48, 64, 96 };
-        string[] labels = { "小 32", "中 48", "大 64", "超大 96" };
+        int[] presets = { 32, 48, 64, 72, 96 };
+        string[] labels = { "小 32", "中 48", "大 64", "72", "超大 96" };
         for (int i = 0; i < presets.Length; i++)
         {
             int size = presets[i];
