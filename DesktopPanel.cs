@@ -152,6 +152,11 @@ abstract class DesktopPanel : Form
         return host;
     }
 
+    internal static bool IsDesktopHost(IntPtr window)
+    {
+        return window != IntPtr.Zero && window == IconHost();
+    }
+
     internal static void CheckDesktopLayer()
     {
         // Explorer can replace the desktop after sign-in or resume without restarting our process.
@@ -161,7 +166,7 @@ abstract class DesktopPanel : Form
         foreach (Form form in Application.OpenForms)
         {
             var panel = form as DesktopPanel;
-            if (panel != null && panel.Visible && panel.IsHandleCreated && !panel.TopMost)
+            if (panel != null && panel.Visible && panel.IsHandleCreated)
                 panels[panel.Handle] = panel;
         }
         if (panels.Count == 0) return;
@@ -178,7 +183,15 @@ abstract class DesktopPanel : Form
             }
             return panels.Count != 0;
         }, IntPtr.Zero);
-        foreach (var panel in obscured) panel.RepairAfterResume();
+        foreach (var panel in obscured)
+        {
+            if (panel.WindowState == FormWindowState.Minimized) panel.WindowState = FormWindowState.Normal;
+            if (panel.TopMost) continue;
+            // Insert directly above the desktop, without taking focus or moving ahead of other apps.
+            panel.changingLayer = true;
+            try { SetWindowPos(panel.Handle, DesktopSlot(panel.Handle), 0, 0, 0, 0, 0x0013); }
+            finally { panel.changingLayer = false; }
+        }
     }
 
     static IntPtr DesktopSlot(IntPtr self)
@@ -188,7 +201,7 @@ abstract class DesktopPanel : Form
         IntPtr above = GetWindow(icons, 3);
         for (int guard = 0; guard < 8 && (above == self || above == icons); guard++)
             above = above == IntPtr.Zero ? IntPtr.Zero : GetWindow(above, 3);
-        return above == IntPtr.Zero ? HwndBottom : above;
+        return above;
     }
 
     [StructLayout(LayoutKind.Sequential)]

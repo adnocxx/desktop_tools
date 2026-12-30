@@ -224,6 +224,25 @@ static class Program
                         var sizedGrid = (IconListView)sizedAgain.Controls.Find("GroupIcons", true).Single();
                         if (sizedGrid.IconCellSize.Width != wideSlot || sizedAgain.Width != sizedColumns * wideSlot) return 31;
                     }
+                    lockButton.PerformClick();
+                    if (sizeMenu.Enabled) return 32;
+                    sizeMenu.DropDownItems.OfType<ToolStripMenuItem>().Single(choice => (int)choice.Tag == 96).PerformClick();
+                    if (app.IconSize != 72) return 32;
+                    var unlockedSizes = (ToolStripMenuItem)panels[1].Controls.Find("PanelOptions", true)
+                        .Single().ContextMenuStrip.Items["IconSize"];
+                    unlockedSizes.DropDownItems.OfType<ToolStripMenuItem>()
+                        .Single(choice => (int)choice.Tag == 96).PerformClick();
+                    int largerSlot = GroupPanel.IconSlotWidth(96);
+                    if (app.IconSize != 96 || sized.IconCellSize.Width != largerSlot
+                        || otherIcons.IconCellSize.Width != wideSlot) return 32;
+                    using (var lockedAgain = new GroupPanel(app, panels[0].Folder))
+                    {
+                        var lockedGrid = (IconListView)lockedAgain.Controls.Find("GroupIcons", true).Single();
+                        if (!lockedAgain.Locked || lockedGrid.IconCellSize.Width != wideSlot) return 32;
+                    }
+                    lockButton.PerformClick();
+                    if (!sizeMenu.Enabled || otherIcons.IconCellSize.Width != largerSlot) return 32;
+                    size72.PerformClick();
                     if (!CheckTodoEdits(app)) return 17;
                     if (!CheckPanelOptions(app, panels[0], panels[1])) return 21;
                 }
@@ -588,6 +607,25 @@ static class DesktopMenu
 
 sealed class ShellHook : NativeWindow
 {
+    const int DesktopMessage = 0x8000 + 4;
+    const uint ForegroundChanged = 3;
+    const uint ObjectReorder = 0x8004;
+    readonly WinEventProc desktopCallback;
+    readonly IntPtr foregroundHook, reorderHook;
+    readonly System.Windows.Forms.Timer layerTimer = new System.Windows.Forms.Timer { Interval = 60 };
+
+    [DllImport("user32.dll")]
+    static extern IntPtr GetDesktopWindow();
+    delegate void WinEventProc(IntPtr hook, uint eventId, IntPtr window, int objectId,
+        int childId, uint threadId, uint time);
+
+    [DllImport("user32.dll")]
+    static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, WinEventProc callback,
+        uint process, uint thread, uint flags);
+
+    [DllImport("user32.dll")]
+    static extern bool UnhookWinEvent(IntPtr hook);
+
     const int ResumeMessage = 0x8000 + 1;
     const int ShowMessage = 0x8000 + 2;
     const int ExitMessage = 0x8000 + 3;
@@ -608,6 +646,33 @@ sealed class ShellHook : NativeWindow
             Width = 0,
             Height = 0
         });
+        // Show Desktop can reorder top-level windows while Explorer already has focus.
+        // Coalesce notifications and check again after the shell animation settles.
+        int remainingChecks = 0;
+        layerTimer.Tick += (s, e) =>
+        {
+            if (--remainingChecks == 0) layerTimer.Stop();
+            DesktopPanel.CheckDesktopLayer();
+        };
+        desktopCallback = (hook, id, window, obj, child, thread, time) =>
+        {
+            if (Handle == IntPtr.Zero) return;
+            if (id == ObjectReorder && window != GetDesktopWindow()) return;
+            if (id == ForegroundChanged && !DesktopPanel.IsDesktopHost(window)) return;
+            if (remainingChecks == 0) PostMessage(Handle, DesktopMessage, IntPtr.Zero, IntPtr.Zero);
+            remainingChecks = 6;
+        };
+        foregroundHook = SetWinEventHook(ForegroundChanged, ForegroundChanged, IntPtr.Zero,
+            desktopCallback, 0, 0, 2); // WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+        reorderHook = SetWinEventHook(ObjectReorder, ObjectReorder, IntPtr.Zero, desktopCallback, 0, 0, 2);
+    }
+
+    internal void CloseShellHook()
+    {
+        if (foregroundHook != IntPtr.Zero) UnhookWinEvent(foregroundHook);
+        if (reorderHook != IntPtr.Zero) UnhookWinEvent(reorderHook);
+        layerTimer.Dispose();
+        DestroyHandle();
     }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -629,6 +694,12 @@ sealed class ShellHook : NativeWindow
     protected override void WndProc(ref Message message)
     {
         const int power = 0x0218;
+        if (message.Msg == DesktopMessage)
+        {
+            layerTimer.Start();
+            DesktopPanel.CheckDesktopLayer();
+            return;
+        }
         if (message.Msg == ExitMessage) { close(); return; }
         if (message.Msg == taskbarCreated || message.Msg == 0x007E || message.Msg == 0x0320 ||
             (message.Msg == 0x001A && message.WParam == new IntPtr(0x0014))) wake(false);
@@ -731,7 +802,7 @@ sealed class DesktopGroups : ApplicationContext
         commandThread = new Thread(WaitForCommand) { IsBackground = true, Name = "小小桌面" };
         commandThread.Start();
         ScheduleWake(false);
-        desktopTimer = new System.Windows.Forms.Timer { Interval = 10000 };
+        desktopTimer = new System.Windows.Forms.Timer { Interval = 1000 };
         desktopTimer.Tick += (s, e) => DesktopPanel.CheckDesktopLayer();
         desktopTimer.Start();
     }
@@ -926,7 +997,7 @@ sealed class DesktopGroups : ApplicationContext
 
     internal static bool IsIconSize(int size)
     {
-        return size == 32 || size == 48 || size == 64 || size == 72 || size == 96;
+        return GroupPanel.IconSizes.Contains(size);
     }
 
     internal void SetIconSize(int size)
@@ -934,7 +1005,8 @@ sealed class DesktopGroups : ApplicationContext
         if (!IsIconSize(size) || IconSize == size) return;
         IconSize = size;
         appearancePending = true;
-        foreach (var group in groups.ToArray()) group.UseIconSize(size);
+        foreach (var group in groups.ToArray())
+            if (group.UseIconSize(size)) group.Save();
         SaveAppearance();
     }
 
@@ -1004,7 +1076,7 @@ sealed class DesktopGroups : ApplicationContext
         var list = (IconListView)sender;
         if (e.Button != MouseButtons.None || Control.MouseButtons != MouseButtons.None ||
             Control.ModifierKeys != Keys.None || list.Capture || list.SelectedIndices.Count > 1 ||
-            (list.ContextMenuStrip != null && list.ContextMenuStrip.Visible)) return;
+            list.ActiveFileMenu != null || (list.ContextMenuStrip != null && list.ContextMenuStrip.Visible)) return;
 
         var hit = list.GetItemAt(e.X, e.Y);
         if (hit == null || (hit == hoverSelection && hit.Selected)) return;
@@ -1143,7 +1215,7 @@ sealed class DesktopGroups : ApplicationContext
         SaveAppearance();
         foreach (var group in groups) group.Close();
         todos.Close();
-        if (shell != null) shell.DestroyHandle();
+        if (shell != null) shell.CloseShellHook();
         tray.Dispose();
         if (mark != null) mark.Dispose();
         if (WindowMark != null) WindowMark.Dispose();
@@ -1151,11 +1223,11 @@ sealed class DesktopGroups : ApplicationContext
         base.ExitThreadCore();
     }
 
-    internal static string Prompt(string title, string value)
+    internal static string Prompt(string title, string value, int maxLength = 60)
     {
         using (var dialog = new Form { Text = title, Font = PanelTypography.Body, StartPosition = FormStartPosition.CenterScreen, ClientSize = new Size(310, 100), FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false })
         {
-            var input = new TextBox { Left = 12, Top = 12, Width = 286, Text = value, MaxLength = 60 };
+            var input = new TextBox { Left = 12, Top = 12, Width = 286, Text = value, MaxLength = maxLength };
             var ok = new Button { Text = "确定", Left = 218, Top = 52, Width = 80, Height = dialog.Font.Height + 8, DialogResult = DialogResult.OK };
             var cancel = new Button { Text = "取消", Left = 130, Top = 52, Width = 80, Height = dialog.Font.Height + 8, DialogResult = DialogResult.Cancel };
             dialog.Controls.AddRange(new Control[] { input, ok, cancel });
@@ -1166,8 +1238,269 @@ sealed class DesktopGroups : ApplicationContext
     }
 }
 
+// Explorer's classic file menu. The shell owns the verbs and their submenus.
+sealed class DesktopFileMenu : IDisposable
+{
+    [ComImport, Guid("000214e6-0000-0000-c000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellFolder
+    {
+        void ParseDisplayName();
+        void EnumObjects();
+        void BindToObject();
+        void BindToStorage();
+        void CompareIDs();
+        void CreateViewObject(IntPtr owner, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IContextMenu menu);
+    }
+
+    [DllImport("shell32.dll", PreserveSig = false)]
+    static extern void SHBindToObject(IntPtr parent, IntPtr pidl, IntPtr bindContext, ref Guid iid, out IShellFolder folder);
+
+    [ComImport, Guid("b63ea76d-1f85-456f-a19c-48159efa858b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellItemArray
+    {
+        void BindToHandler(IntPtr context, ref Guid handler, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IContextMenu menu);
+    }
+
+    [ComImport, Guid("000214e4-0000-0000-c000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IContextMenu
+    {
+        [PreserveSig] int QueryContextMenu(IntPtr menu, uint index, uint first, uint last, uint flags);
+        void InvokeCommand(ref InvokeInfo info);
+        [PreserveSig] int GetCommandString(UIntPtr offset, uint kind, IntPtr reserved,
+            [Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder buffer, uint length);
+    }
+
+    [ComImport, Guid("000214f4-0000-0000-c000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IContextMenu2
+    {
+        void QueryContextMenu();
+        void InvokeCommand();
+        void GetCommandString();
+        [PreserveSig] int HandleMenuMsg(int message, IntPtr wparam, IntPtr lparam);
+    }
+
+    [ComImport, Guid("bcfce0a0-ec17-11d0-8d10-00a0c90f2719"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IContextMenu3
+    {
+        void QueryContextMenu();
+        void InvokeCommand();
+        void GetCommandString();
+        void HandleMenuMsg();
+        [PreserveSig] int HandleMenuMsg2(int message, IntPtr wparam, IntPtr lparam, out IntPtr result);
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct InvokeInfo
+    {
+        internal int Size;
+        internal uint Mask;
+        internal IntPtr Owner, Verb, Parameters;
+        [MarshalAs(UnmanagedType.LPStr)] internal string Directory;
+        internal int Show, HotKey;
+        internal IntPtr Icon, Title, VerbW, ParametersW;
+        [MarshalAs(UnmanagedType.LPWStr)] internal string DirectoryW;
+        internal IntPtr TitleW;
+        internal Point Location;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void SHParseDisplayName(string path, IntPtr context, out IntPtr pidl, uint flags, IntPtr attributes);
+    [DllImport("shell32.dll", PreserveSig = false)]
+    static extern void SHCreateShellItemArrayFromIDLists(int count, IntPtr[] ids, out IShellItemArray items);
+    [DllImport("user32.dll")] static extern IntPtr CreatePopupMenu();
+    [DllImport("user32.dll")] static extern bool DestroyMenu(IntPtr menu);
+    [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr menu);
+    [DllImport("user32.dll")] static extern uint GetMenuItemID(IntPtr menu, int index);
+    [DllImport("user32.dll")] static extern bool DeleteMenu(IntPtr menu, uint index, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool AppendMenu(IntPtr menu, uint flags, UIntPtr id, string label);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool InsertMenu(IntPtr menu, uint position, uint flags, UIntPtr id, string label);
+    [DllImport("user32.dll")]
+    static extern int TrackPopupMenuEx(IntPtr menu, uint flags, int x, int y, IntPtr owner, IntPtr options);
+
+    const int First = 1, Last = 0x6fff, Restore = 0x7000;
+    static bool shellMenuInitialized;
+    readonly IntPtr popup = CreatePopupMenu();
+    IContextMenu context;
+    IContextMenu2 menu2;
+    IContextMenu3 menu3;
+
+    internal void Build(string[] paths, bool locked, bool extended, IntPtr backgroundOwner = default(IntPtr), int iconSize = 48)
+    {
+        // Some installed shell handlers stall when their first query is for a folder.
+        // Initialize them once against our executable without displaying that menu.
+        if (!shellMenuInitialized && Directory.Exists(paths[0]))
+        {
+            using (var initial = new DesktopFileMenu())
+                initial.Query(new[] { Application.ExecutablePath }, 0);
+        }
+        const uint canRename = 0x10, extendedVerbs = 0x100;
+        bool background = backgroundOwner != IntPtr.Zero;
+        uint flags = paths.Length == 1 && !locked && !background ? canRename : 0;
+        if (extended) flags |= extendedVerbs;
+        Query(paths, flags, backgroundOwner);
+        if (locked)
+        {
+            // Unknown extensions can move or delete files, so only keep known read/open verbs.
+            for (int i = GetMenuItemCount(popup) - 1; i >= 0; i--)
+                if (!AllowedWhenLocked(Verb(GetMenuItemID(popup, i)))) DeleteMenu(popup, (uint)i, 0x400);
+        }
+        if (background)
+        {
+            const uint byPosition = 0x400, submenu = 0x10, disabled = 3;
+            uint groupFlags = byPosition | submenu | (locked ? disabled : 0);
+            IntPtr view = CreatePopupMenu();
+            IntPtr sort = CreatePopupMenu();
+            if (!InsertMenu(popup, 0, groupFlags, new UIntPtr(unchecked((ulong)view.ToInt64())), "查看(&V)")) DestroyMenu(view);
+            else
+            {
+                foreach (int size in GroupPanel.IconSizes)
+                    AppendMenu(view, size == iconSize ? 8u : 0u, new UIntPtr(SizeBase + (uint)size), size + " 像素");
+            }
+            if (!InsertMenu(popup, 1, groupFlags, new UIntPtr(unchecked((ulong)sort.ToInt64())), "排序方式(&O)")) DestroyMenu(sort);
+            else
+            {
+                AppendMenu(sort, 0, new UIntPtr(SortName), "名称");
+                AppendMenu(sort, 0, new UIntPtr(SortType), "项目类型");
+                AppendMenu(sort, 0, new UIntPtr(SortTime), "修改日期");
+            }
+            InsertMenu(popup, 2, byPosition, new UIntPtr(RefreshGroup), "刷新(&E)");
+            InsertMenu(popup, 3, byPosition | 0x800, UIntPtr.Zero, null);
+            AppendMenu(popup, 0x800, UIntPtr.Zero, null);
+            AppendMenu(popup, 0, new UIntPtr(OpenGroup), "打开分组文件夹");
+            AppendMenu(popup, 0x800, UIntPtr.Zero, null);
+            AppendMenu(popup, 0, new UIntPtr(DisplaySettings), "显示设置(&D)");
+            AppendMenu(popup, 0, new UIntPtr(Personalize), "个性化(&R)");
+            return;
+        }
+        if (GetMenuItemCount(popup) <= 0) throw new InvalidOperationException("系统菜单为空");
+        AppendMenu(popup, 0x800, UIntPtr.Zero, null);
+        AppendMenu(popup, locked ? 3u : 0u, new UIntPtr(Restore), "移回桌面");
+    }
+
+    const uint RefreshGroup = 0x7001, OpenGroup = 0x7002;
+    const uint SortName = 0x7003, SortType = 0x7004, SortTime = 0x7005, SizeBase = 0x7100;
+    const uint DisplaySettings = 0x7006, Personalize = 0x7007;
+    internal int RequestedSize { get; private set; }
+
+    void Query(string[] paths, uint flags, IntPtr backgroundOwner = default(IntPtr))
+    {
+        if (popup == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        var ids = new IntPtr[paths.Length];
+        IShellItemArray items = null;
+        try
+        {
+            for (int i = 0; i < paths.Length; i++)
+                SHParseDisplayName(paths[i], IntPtr.Zero, out ids[i], 0, IntPtr.Zero);
+            var iid = typeof(IContextMenu).GUID;
+            if (backgroundOwner != IntPtr.Zero)
+            {
+                // The background belongs to the group's physical folder, including when empty.
+                var folderId = typeof(IShellFolder).GUID;
+                IShellFolder folder;
+                SHBindToObject(IntPtr.Zero, ids[0], IntPtr.Zero, ref folderId, out folder);
+                try { folder.CreateViewObject(backgroundOwner, ref iid, out context); }
+                finally { Marshal.ReleaseComObject(folder); }
+            }
+            else
+            {
+                SHCreateShellItemArrayFromIDLists(ids.Length, ids, out items);
+                var handler = new Guid("3981e225-f559-11d3-8e3a-00c04f6837d5"); // BHID_SFUIObject
+                items.BindToHandler(IntPtr.Zero, ref handler, ref iid, out context);
+            }
+        }
+        finally
+        {
+            if (items != null) Marshal.ReleaseComObject(items);
+            foreach (IntPtr id in ids) Marshal.FreeCoTaskMem(id);
+        }
+        menu3 = context as IContextMenu3;
+        if (menu3 == null) menu2 = context as IContextMenu2;
+        Marshal.ThrowExceptionForHR(context.QueryContextMenu(popup, 0, First, Last, flags));
+        shellMenuInitialized = true;
+    }
+
+    static bool AllowedWhenLocked(string verb)
+    {
+        return verb == "open" || verb == "copy" || verb == "properties" || verb == "runas"
+            || verb == "opencontaining" || verb == "copypath" || verb == "copyaspath";
+    }
+
+    string Verb(uint id)
+    {
+        if (id < First || id > Last) return "";
+        var buffer = new System.Text.StringBuilder(256);
+        return context.GetCommandString(new UIntPtr(id - First), 4, IntPtr.Zero, buffer, 256) == 0
+            ? buffer.ToString().ToLowerInvariant() : "";
+    }
+
+    internal bool Forward(ref Message message)
+    {
+        switch (message.Msg)
+        {
+            case 0x0117: // WM_INITMENUPOPUP
+            case 0x002B: // WM_DRAWITEM
+            case 0x002C: // WM_MEASUREITEM
+            case 0x0120: // WM_MENUCHAR
+                IntPtr result;
+                if (menu3 != null && menu3.HandleMenuMsg2(message.Msg, message.WParam, message.LParam, out result) == 0)
+                {
+                    message.Result = result;
+                    return true;
+                }
+                if (menu2 != null && message.Msg != 0x0120 &&
+                    menu2.HandleMenuMsg(message.Msg, message.WParam, message.LParam) == 0)
+                {
+                    message.Result = new IntPtr(1);
+                    return true;
+                }
+                break;
+        }
+        return false;
+    }
+
+    internal string Show(Control owner, Point point, string folder, bool locked)
+    {
+        int id = TrackPopupMenuEx(popup, 0x0102, point.X, point.Y, owner.Handle, IntPtr.Zero);
+        if (id == RefreshGroup) return "refresh";
+        if (id == OpenGroup) return "folder";
+        if (id == DisplaySettings) return "ms-settings:display";
+        if (id == Personalize) return "ms-settings:personalization";
+        if (!locked && id == SortName) return "sortName";
+        if (!locked && id == SortType) return "sortType";
+        if (!locked && id == SortTime) return "sortTime";
+        if (!locked && id > SizeBase && DesktopGroups.IsIconSize(id - (int)SizeBase))
+        {
+            RequestedSize = id - (int)SizeBase;
+            return "size";
+        }
+        if (id == Restore) return locked ? "" : "restore";
+        if (id < First || id > Last) return "";
+        string verb = Verb((uint)id);
+        if (locked && !AllowedWhenLocked(verb)) return "";
+        if (verb == "rename" || verb == "delete") return verb;
+        IntPtr offset = new IntPtr(id - First);
+        var info = new InvokeInfo { Size = Marshal.SizeOf(typeof(InvokeInfo)), Owner = owner.Handle,
+            Mask = 0x00004000 | 0x20000000, Verb = offset, VerbW = offset,
+            Directory = folder, DirectoryW = folder, Show = 1, Location = point };
+        if ((Control.ModifierKeys & Keys.Shift) != 0) info.Mask |= 0x10000000;
+        if ((Control.ModifierKeys & Keys.Control) != 0) info.Mask |= 0x40000000;
+        context.InvokeCommand(ref info);
+        return "";
+    }
+
+    public void Dispose()
+    {
+        if (popup != IntPtr.Zero) DestroyMenu(popup);
+        if (context != null) Marshal.ReleaseComObject(context);
+    }
+}
+
 class IconListView : ListView
 {
+    internal Func<Point, bool> ShowFileMenu;
+    internal DesktopFileMenu ActiveFileMenu;
     const int ScrollMessage = 0x1014; // LVM_SCROLL
     internal bool GlassBackground { get; set; }
     int wheelDelta;
@@ -1486,6 +1819,29 @@ class IconListView : ListView
 
     protected override void WndProc(ref Message message)
     {
+        if (ActiveFileMenu != null && ActiveFileMenu.Forward(ref message)) return;
+        if (message.Msg == 0x007B && ShowFileMenu != null) // WM_CONTEXTMENU
+        {
+            if (ActiveFileMenu != null) return;
+            int packed = unchecked((int)message.LParam.ToInt64());
+            Point point;
+            if (packed == -1)
+            {
+                if (SelectedItems.Count == 0) { ShowFileMenu(PointToScreen(new Point(12, 12))); return; }
+                var item = SelectedItems[0];
+                item.EnsureVisible();
+                point = PointToScreen(new Point(item.Bounds.Left, item.Bounds.Bottom));
+            }
+            else
+            {
+                point = new Point((short)packed, (short)(packed >> 16));
+                Point client = PointToClient(point);
+                var item = GetItemAt(client.X, client.Y);
+                if (item == null) { SelectedItems.Clear(); ShowFileMenu(point); return; }
+                if (!item.Selected) { SelectedItems.Clear(); item.Selected = true; }
+            }
+            if (ShowFileMenu(point)) return;
+        }
         // Keep the native scroll range, but give the entire borderless HWND to the items.
         // This leaves no non-client strip for Windows to draw during a scroll or resize.
         const int calculateNonClient = 0x0083, hitTest = 0x0084, paintNonClient = 0x0085;
@@ -1549,6 +1905,7 @@ sealed class GroupPanel : DesktopPanel
     readonly Label empty;
     ImageList icons = new ImageList { ImageSize = new Size(48, 48), ColorDepth = ColorDepth.Depth32Bit };
     int iconSize = 48;
+    bool saveInitialLockedIconSize;
 
     public string Folder { get; private set; }
     public string ItemsPath { get; private set; }
@@ -1593,6 +1950,12 @@ sealed class GroupPanel : DesktopPanel
             delete.Enabled = editable;
         };
         list.ContextMenuStrip = itemMenu;
+        list.ShowFileMenu = ShowFileMenu;
+        empty.MouseUp += (s, e) =>
+        {
+            if (e.Button == MouseButtons.Right) ShowFileMenu(empty.PointToScreen(e.Location));
+        };
+        Shown += (s, e) => WatchShellChanges();
         list.KeyDown += (s, e) =>
         {
             if (e.KeyCode != Keys.Delete) return;
@@ -1617,10 +1980,114 @@ sealed class GroupPanel : DesktopPanel
         Disposed += (s, e) => { icons.Dispose(); itemMenu.Dispose(); };
         ApplyIconMetrics(app.IconSize);
         RestoreLayout(list);
+        if (saveInitialLockedIconSize) Save();
         AddIconSizeMenu();
         Hints.SetToolTip(list, "拖动图标可调整顺序");
         delete.Enabled = !Locked;
         UpdateEmptyText();
+        RefreshItems();
+    }
+
+    void WatchShellChanges()
+    {
+        // Cut completes later, when Explorer pastes the selection in another folder.
+        var timer = new System.Windows.Forms.Timer { Interval = 250 };
+        var watcher = new FileSystemWatcher(ItemsPath) {
+            NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName, SynchronizingObject = this
+        };
+        FileSystemEventHandler changed = (s, e) =>
+        {
+            if (IsDisposed || Disposing) return;
+            timer.Stop();
+            timer.Start();
+        };
+        watcher.Created += changed;
+        watcher.Deleted += changed;
+        watcher.Renamed += (s, e) => changed(s, e);
+        timer.Tick += (s, e) =>
+        {
+            if (list.ActiveFileMenu != null || list.Capture) return;
+            timer.Stop();
+            var current = new HashSet<string>(list.Items.Cast<ListViewItem>().Select(ItemPath), StringComparer.Ordinal);
+            string[] entries = ReadEntries();
+            if (entries != null && !current.SetEquals(entries)) RefreshItems(entries);
+        };
+        Disposed += (s, e) => { watcher.Dispose(); timer.Dispose(); };
+        try { watcher.EnableRaisingEvents = true; }
+        catch (IOException ex) { Program.LogFailure(ex); }
+        catch (UnauthorizedAccessException ex) { Program.LogFailure(ex); }
+    }
+
+    bool ShowFileMenu(Point point)
+    {
+        string[] paths = SelectedPaths();
+        if (list.ActiveFileMenu != null) return true;
+        bool background = paths.Length == 0;
+        using (var menu = new DesktopFileMenu())
+        {
+            try
+            {
+                menu.Build(background ? new[] { ItemsPath } : paths, Locked,
+                    (ModifierKeys & Keys.Shift) != 0, background ? list.Handle : IntPtr.Zero, iconSize);
+            }
+            catch (Exception ex)
+            {
+                Program.LogFailure(ex);
+                if (background) PanelMenu.Show(this, PointToClient(point));
+                return background;
+            }
+            list.ActiveFileMenu = menu;
+            try
+            {
+                string action = menu.Show(list, point, ItemsPath, Locked);
+                if (action == "refresh") RefreshItems();
+                if (action == "size" && !Locked) app.SetIconSize(menu.RequestedSize);
+                if (!Locked && action.StartsWith("sort", StringComparison.Ordinal)) SortIcons(action);
+                if (action == "folder" || action.StartsWith("ms-settings:", StringComparison.Ordinal))
+                {
+                    string target = action == "folder" ? ItemsPath : action;
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(target) { UseShellExecute = true });
+                }
+                if (action == "restore" && !Locked) app.Restore(paths);
+                if (action == "delete") DeleteSelected();
+                if (action == "rename" && !Locked && paths.Length == 1) RenameItem(paths[0]);
+            }
+            catch (Exception ex)
+            {
+                if (ex.HResult != unchecked((int)0x800704C7)) MessageBox.Show(this, ex.Message, "无法执行此操作");
+            }
+            finally { list.ActiveFileMenu = null; }
+        }
+        return true;
+    }
+
+    void SortIcons(string action)
+    {
+        var files = list.Items.Cast<ListViewItem>().Select(ItemPath);
+        var byName = StringComparer.CurrentCultureIgnoreCase;
+        var ordered = action == "sortTime" ? files.OrderByDescending(File.GetLastWriteTimeUtc).ThenBy(Path.GetFileName, byName)
+            : action == "sortType" ? files.OrderBy(p => Directory.Exists(p) ? "" : Path.GetExtension(p), byName).ThenBy(Path.GetFileName, byName)
+            : files.OrderBy(Path.GetFileName, byName);
+        SaveOrder(ordered);
+        RefreshItems();
+    }
+
+    void RenameItem(string path)
+    {
+        string original = Path.GetFileName(path);
+        bool shortcut = original.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) && !Directory.Exists(path);
+        string caption = shortcut ? Path.GetFileNameWithoutExtension(original) : original;
+        string name = DesktopGroups.Prompt("重命名", caption, shortcut ? 251 : 255);
+        if (name == null || name == caption) return;
+        if (name == "." || name == ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            name.EndsWith(".") || name.EndsWith(" ")) throw new ArgumentException("请输入有效的文件名。");
+        if (shortcut && !name.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) name += ".lnk";
+        string target = Path.Combine(ItemsPath, name);
+        if (Directory.Exists(path)) Directory.Move(path, target);
+        else File.Move(path, target);
+        foreach (ListViewItem item in list.Items)
+            if (ItemPath(item) == path) item.Tag = target;
+        SaveOrder();
         RefreshItems();
     }
 
@@ -1841,9 +2308,14 @@ sealed class GroupPanel : DesktopPanel
 
     void SaveOrder()
     {
+        SaveOrder(list.Items.Cast<ListViewItem>().Select(ItemPath));
+    }
+
+    void SaveOrder(IEnumerable<string> paths)
+    {
         var document = new XElement("order");
-        foreach (ListViewItem item in list.Items)
-            document.Add(new XElement("item", new XAttribute("name", Path.GetFileName(ItemPath(item)))));
+        foreach (string path in paths)
+            document.Add(new XElement("item", new XAttribute("name", Path.GetFileName(path))));
         try { DesktopPanel.WriteXml(Path.Combine(Folder, "order.xml"), document); }
         catch (IOException ex) { MessageBox.Show(this, ex.Message, "无法保存图标顺序"); }
         catch (UnauthorizedAccessException ex) { MessageBox.Show(this, ex.Message, "无法保存图标顺序"); }
@@ -1860,12 +2332,21 @@ sealed class GroupPanel : DesktopPanel
 
     string[] SelectedPaths() { return list.SelectedItems.Cast<ListViewItem>().Select(item => (string)item.Tag).ToArray(); }
 
+    string[] ReadEntries()
+    {
+        try { return Directory.GetFileSystemEntries(ItemsPath); }
+        catch (IOException ex) { Program.LogFailure(ex); return null; }
+        catch (UnauthorizedAccessException ex) { Program.LogFailure(ex); return null; }
+    }
+
     public void RefreshItems()
     {
-        string[] entries;
-        try { entries = Directory.GetFileSystemEntries(ItemsPath); }
-        catch (IOException ex) { Program.LogFailure(ex); return; }
-        catch (UnauthorizedAccessException ex) { Program.LogFailure(ex); return; }
+        string[] entries = ReadEntries();
+        if (entries != null) RefreshItems(entries);
+    }
+
+    void RefreshItems(string[] entries)
+    {
         list.BeginUpdate();
         try
         {
@@ -1899,9 +2380,18 @@ sealed class GroupPanel : DesktopPanel
 
     protected override void ReadPanelSettings(XElement settings)
     {
-        ApplyIconMetrics(app.IconSize);
+        int savedSize;
+        bool hasLockedSize = Int32.TryParse((string)settings.Attribute("lockedIconSize"), out savedSize)
+            && DesktopGroups.IsIconSize(savedSize);
+        saveInitialLockedIconSize = Locked && !hasLockedSize;
+        ApplyIconMetrics(Locked && hasLockedSize ? savedSize : app.IconSize);
         // Keep the saved pixel width when the icon slot changes, instead of stretching the window.
-        FitStoredWidthToCell(IconSlotWidth(app.IconSize));
+        FitStoredWidthToCell(IconSlotWidth(iconSize));
+    }
+
+    protected override void WritePanelSettings(XElement settings)
+    {
+        if (Locked) settings.SetAttributeValue("lockedIconSize", iconSize);
     }
 
     internal static int IconSlotWidth(int size)
@@ -1910,17 +2400,19 @@ sealed class GroupPanel : DesktopPanel
         return size + Math.Max(52, size / 2);
     }
 
+    internal static readonly int[] IconSizes = { 32, 48, 64, 72, 96 };
+
     void AddIconSizeMenu()
     {
         var sizes = new ToolStripMenuItem("图标大小") { Name = "IconSize" };
-        int[] presets = { 32, 48, 64, 72, 96 };
+        int[] presets = IconSizes;
         string[] labels = { "小 32", "中 48", "大 64", "72", "超大 96" };
         for (int i = 0; i < presets.Length; i++)
         {
             int size = presets[i];
             var choice = new ToolStripMenuItem(labels[i]) { Tag = size,
                 ForeColor = SystemColors.MenuText, BackColor = SystemColors.Menu };
-            choice.Click += (s, e) => app.SetIconSize(size);
+            choice.Click += (s, e) => { if (!Locked) app.SetIconSize(size); };
             sizes.DropDownItems.Add(choice);
         }
         sizes.DropDown.BackColor = SystemColors.Menu;
@@ -1935,18 +2427,25 @@ sealed class GroupPanel : DesktopPanel
             foreach (ToolStripMenuItem choice in sizes.DropDownItems)
                 choice.Checked = (int)choice.Tag == app.IconSize;
         };
-        sizes.MouseHover += (s, e) => { if (!sizes.DropDown.Visible) sizes.ShowDropDown(); };
+        sizes.Enabled = !Locked;
+        LockChanged += (s, e) =>
+        {
+            sizes.Enabled = !Locked;
+            if (Locked) sizes.HideDropDown();
+            else UseIconSize(app.IconSize);
+        };
+        sizes.MouseHover += (s, e) => { if (sizes.Enabled && !sizes.DropDown.Visible) sizes.ShowDropDown(); };
         PanelMenu.Items.Insert(1, sizes);
     }
 
-    internal void UseIconSize(int size)
+    internal bool UseIconSize(int size)
     {
-        if (!DesktopGroups.IsIconSize(size) || size == iconSize) return;
+        if (Locked || !DesktopGroups.IsIconSize(size) || size == iconSize) return false;
         ApplyIconMetrics(size);
         RefreshItems();
         ApplyIconColumnWidth();
         KeepOnScreen();
-        Save();
+        return true;
     }
 
     void ApplyIconMetrics(int size)
